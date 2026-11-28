@@ -2,12 +2,14 @@
 import asyncio
 import io
 import struct
+from contextlib import asynccontextmanager, suppress
+from itertools import count
 from types import SimpleNamespace
 
 import pytest
 from PIL import Image
 
-from ai_phone.ai_connect import api, hdc, ios_wda, unified
+from ai_phone.ai_connect import api, hdc, ios_wda, native, unified
 from ai_phone.ai_connect.activity import is_read_only_shell
 from ai_phone.ai_connect.agent_channel import NativeAgentChannel
 from ai_phone.ai_connect.android import is_read_only_service
@@ -46,6 +48,44 @@ def test_proc_probe_activity_requires_every_argument_to_be_a_literal_proc_path(c
     assert hdc.Activity().feed(hdc_packet(1001, command + b"\0")) == expected
 
 
+@pytest.mark.parametrize("service", [
+    b"jdwp",
+    b"track-jdwp",
+    b"track-app",
+    b"shell,v2,TERM=dumb,raw:getprop",
+    b"shell,v2,TERM=dumb,raw:getprop ro.product.model",
+    b"shell,v2,TERM=dumb,raw:pm list packages",
+    b"shell,v2,TERM=dumb,raw:pm list packages -3",
+    b"shell,v2,TERM=dumb,raw:dumpsys activity activities",
+    b"shell,v2,TERM=dumb,raw:dumpsys window windows",
+    b"shell,v2,TERM=dumb,raw:dumpsys webviewupdate",
+    b"exec:screencap -p",
+    b"exec:screencap '-p'",
+])
+def test_adb_subscriptions_and_literal_probes_are_read_only(service):
+    assert is_read_only_service(service)
+
+
+@pytest.mark.parametrize("service", [
+    b"jdwp:1234",
+    b"track-app:unknown",
+    b"shell:getprop ro..model",
+    b"shell:getprop $PROP",
+    b"shell:getprop $(id)",
+    b"shell:getprop ro.product.model\ninput tap 4 5",
+    b"shell:pm list packages | grep example",
+    b"shell:dumpsys activity activities; input tap 4 5",
+    b"shell:dumpsys window windows && input tap 4 5",
+    b"shell:dumpsys webviewupdate > /data/local/tmp/output",
+    b"shell:dumpsys battery set level 0",
+    b"shell:pm clear com.example",
+    b"shell:am start -n com.example/.Main",
+    b"exec:screencap '-p' 2>/dev/null",
+])
+def test_adb_read_classification_rejects_mutations_and_shell_syntax(service):
+    assert not is_read_only_service(service)
+
+
 def test_hdc_read_classification_handles_split_shell_payloads_and_combined_frames():
     tracker = hdc.Activity()
     heartbeat = hdc_packet(5000, channel=0)
@@ -80,6 +120,16 @@ class Socket:
         await self.outgoing.put(data)
 
 
+class AdbPeer(Socket):
+    async def __aiter__(self):
+        while True:
+            yield await self.outgoing.get()
+
+    async def send(self, data):
+        field = "text" if isinstance(data, str) else "bytes"
+        await self.incoming.put({"type": "websocket.receive", field: data})
+
+
 @pytest.mark.parametrize(("platform", "simulator", "protocol", "route"), [
     ("android", False, "adb-connect", api.native_socket),
     ("ios", False, "wda-http", api.native_webkit_socket),
@@ -92,7 +142,7 @@ async def test_native_traffic_preserves_reads_and_invalidates_writes(
     hub = app.state.hub = Hub()
     direct = api.state(app)
     serial = "harmony-vm:local" if simulator else "test-device"
-    peer = Socket(app)
+    peer = AdbPeer(app) if platform == "android" else Socket(app)
     connected = asyncio.Event()
 
     async def host_request(message):
@@ -159,8 +209,48 @@ async def test_native_traffic_preserves_reads_and_invalidates_writes(
         await source.incoming.put({"type": "websocket.receive", "bytes": data})
         assert await asyncio.wait_for(destination.outgoing.get(), 2) == data
 
+    adb_ids = count(1)
+    adb_readers = asyncio.Queue()
+    adb_trackers = []
+
+    async def drain():
+        pass
+
+    # Use the actual Agent ADB wire bridge. Only the selected host adbd connection is faked.
+    @asynccontextmanager
+    async def device_connection(device_serial, transport_id):
+        assert (device_serial, transport_id) == (serial, transport)
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"OKAY")
+        adb_readers.put_nowait(reader)
+        yield reader, SimpleNamespace(write=lambda _data: None, drain=drain)
+
+    async def adb_send(command, caller_id, local_id, data=b""):
+        magic = int.from_bytes(command, "little") ^ 0xffffffff
+        packet = native.HEADER.pack(command, caller_id, local_id, len(data), 0, magic) + data
+        await sock.incoming.put({"type": "websocket.receive", "bytes": packet})
+
+    async def adb_receive(command, caller_id):
+        packet = await asyncio.wait_for(sock.outgoing.get(), 2)
+        kind, local_id, remote_id, size, *_ = native.HEADER.unpack_from(packet)
+        payload = packet[native.HEADER.size:]
+        assert (kind, remote_id, size) == (command, caller_id, len(payload))
+        return local_id, payload
+
+    async def adb_open(service):
+        caller_id = next(adb_ids)
+        await adb_send(b"OPEN", caller_id, 0, service + b"\0")
+        local_id, _ = await adb_receive(b"OKAY", caller_id)
+        return caller_id, local_id, adb_readers.get_nowait()
+
     async def read_activity():
-        if simulator:
+        if platform == "android":
+            for caller_id, local_id, reader in adb_trackers:
+                payload = b"0000"
+                reader.feed_data(payload)
+                assert await adb_receive(b"WRTE", caller_id) == (local_id, payload)
+                await adb_send(b"OKAY", caller_id, local_id)
+        elif simulator:
             probe = hdc_packet(1001, b"cat /proc/1234/cmdline /proc/1234/stat\0")
             await transfer(data=hdc_packet(5) + hdc_packet(2501) + hdc_packet(2505) + probe[:-1])
             await transfer(data=probe[-1:] + hdc_packet(2))
@@ -168,7 +258,9 @@ async def test_native_traffic_preserves_reads_and_invalidates_writes(
             await transfer(event="request" if platform == "ios" else "renew")
 
     async def write_activity():
-        if simulator:
+        if platform == "android":
+            await adb_open(b"shell,v2,raw:input tap 4 5")
+        elif simulator:
             await transfer(data=hdc_packet(1001, b"uitest uiInput click 4 5"))
         elif platform == "ios":
             result = await client.post(base + "/wda/session/public/wda/tap", headers=headers)
@@ -195,19 +287,32 @@ async def test_native_traffic_preserves_reads_and_invalidates_writes(
         return result
 
     tunnel = asyncio.create_task(route("lease", sock))
+    adb_task = None
     try:
         await asyncio.wait_for(connected.wait(), 2)
+        if platform == "android":
+            monkeypatch.setattr(native, "device_connection", device_connection)
+            device = native.DeviceTransport(peer, serial, transport, renew_activity=True)
+            device.version = 0x01000001  # adb connect already negotiated the wire version.
+            adb_task = asyncio.create_task(device.run())
+            for service in (b"track-jdwp", b"track-app"):
+                adb_trackers.append(await adb_open(service))
+        during_reads = await during_capture(observe(), read_activity)
+        # Exercise the post-observe race independently of the in-progress one.
         first = await observe()
         assert first.status_code == 200, first.text
         before, expiry, revision = lease.screen, lease.expires, lease.native_revision
         await read_activity()
-        assert lease.screen is before and lease.expires > expiry and lease.native_revision == revision
+        preserved = lease.screen is before and lease.expires > expiry and lease.native_revision == revision
         if platform == "ios":
             read_wda = await client.get(base + "/wda/session/public/source", headers=headers)
             assert read_wda.status_code == 200 and lease.screen is before and lease.native_revision == revision
 
         acted = await client.post(base + "/act", headers=headers, json=action_for(first.json()))
-        assert acted.status_code == 200, acted.text
+        assert (during_reads.status_code, acted.status_code) == (200, 200), (
+            during_reads.json().get("detail"), acted.json().get("detail"),
+        )
+        assert preserved
         assert acted.json()["action_status"] == "executed" and len(taps) == 1
         if platform == "android":
             frame_id = acted.json()["observation"]["frame_id"]
@@ -219,7 +324,7 @@ async def test_native_traffic_preserves_reads_and_invalidates_writes(
             assert tapped.status_code == 200 and taps[-1] == (4, 5)
         action_count = len(taps)
 
-        observed = await during_capture(observe(), read_activity)
+        observed = await observe()
         assert observed.status_code == 200, observed.text
         new_frame = observed.json()
         assert new_frame["frame_id"] == lease.screen.ident and lease.native_revision == revision
@@ -247,7 +352,13 @@ async def test_native_traffic_preserves_reads_and_invalidates_writes(
             assert "取帧期间有原生操作" in receipt["detail"] == receipt["observation_error"]
     finally:
         await sock.incoming.put({"type": "websocket.disconnect"})
-        await asyncio.wait_for(tunnel, 2)
+        try:
+            await asyncio.wait_for(tunnel, 2)
+        finally:
+            if adb_task is not None:
+                adb_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await adb_task
 
 
 @pytest.mark.parametrize(("method", "route", "body", "field"), [

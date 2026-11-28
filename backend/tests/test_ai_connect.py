@@ -477,6 +477,8 @@ async def test_native_tunnels_route_to_two_agents_and_revoke_one_phone(client, a
     (b"localabstract:webview_devtools_remote_1234", False, "request"),
     (b"shell,v2,pty:", True, "request"),
     (b"shell,v2,raw:input tap 4 5", True, "request"),
+    (b"shell:input text sensitive-text", True, "request"),
+    (b"unknown-sensitive-prefix:sensitive-parameter", True, "request"),
     (b"shell:am start -n com.example/.Main", True, "request"),
     (b"shell:pm clear com.example", True, "request"),
     (b"shell:cat /proc/net/unix; input tap 4 5", True, "request"),
@@ -498,6 +500,10 @@ async def test_adb_stream_activity_follows_the_device_service(monkeypatch, servi
     reader = asyncio.StreamReader()
     reader.feed_data(b"OKAY")
     writes = []
+    log_types = []
+
+    def log_activity(_message, service_type):
+        log_types.append(service_type)
 
     async def drain():
         pass
@@ -512,6 +518,7 @@ async def test_adb_stream_activity_follows_the_device_service(monkeypatch, servi
         return native.HEADER.pack(name, remote, local, len(data), 0, magic) + data
 
     monkeypatch.setattr(native, "device_connection", selected)
+    monkeypatch.setattr(native.logger, "info", log_activity)
     device = native.DeviceTransport(Wire(), "A", 3, renew_activity=renew_activity)
     device.version = 0x01000001
     task = asyncio.create_task(device.run())
@@ -531,6 +538,10 @@ async def test_adb_stream_activity_follows_the_device_service(monkeypatch, servi
         assert await asyncio.wait_for(sent.get(), 1) == event
         assert (await asyncio.wait_for(sent.get(), 1))[native.HEADER.size:] == b"device reply"
         await received.put(packet(b"OKAY", 7, local))
+        service_type = service.decode().partition(":")[0].partition(",")[0]
+        if service_type == "unknown-sensitive-prefix":
+            service_type = "other"
+        assert log_types == ([service_type] if event == "request" else [])
     finally:
         await received.put(None)
         await asyncio.wait_for(task, 1)

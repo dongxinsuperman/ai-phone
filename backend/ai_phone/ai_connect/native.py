@@ -8,6 +8,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from secrets import randbelow
 
+from loguru import logger
 from websockets.exceptions import ConnectionClosed
 
 from .activity import RENEW_ACTIVITY, WRITE_ACTIVITY
@@ -17,6 +18,10 @@ from .android import adb_connection, device_connection, is_read_only_service, lo
 HEADER = struct.Struct("<4s5I")
 MAX_PACKET = 1024 * 1024
 CHUNK = 64 * 1024
+_LOG_SERVICE_TYPES = {
+    b"shell", b"exec", b"sync", b"reverse", b"jdwp", b"track-jdwp", b"track-app",
+    b"tcp", b"localabstract", b"localreserved", b"localfilesystem",
+}
 
 
 async def packets(ws):
@@ -48,6 +53,8 @@ class Stream:
     writer: asyncio.StreamWriter | None = None
     task: asyncio.Task | None = None
     activity: str = WRITE_ACTIVITY
+    service_type: str = "other"
+    write_reported: bool = False
 
 
 @dataclass
@@ -97,6 +104,12 @@ class DeviceTransport:
         await self.send(b"CNXN", self.version, self.max_payload,
                         b"device::" + banner.encode() + b"features=" + b",".join(features) + b";\0")
 
+    async def report_activity(self, stream):
+        if stream.activity == WRITE_ACTIVITY and not stream.write_reported:
+            stream.write_reported = True
+            logger.info("ADB 直连发送画面作废事件 | service={}", stream.service_type)
+        await self.ws.send(stream.activity)
+
     async def service(self, stream, name):
         opened = False
         try:
@@ -104,8 +117,12 @@ class DeviceTransport:
                 return
             if self.renew_activity and is_read_only_service(name):
                 stream.activity = RENEW_ACTIVITY
+            else:
+                prefix = name.split(b":", 1)[0].split(b",", 1)[0]
+                if prefix in _LOG_SERVICE_TYPES:
+                    stream.service_type = prefix.decode("ascii")
             if name.startswith(b"reverse:"):
-                await self.ws.send(stream.activity)
+                await self.report_activity(stream)
                 await self.send(b"OKAY", stream.local, stream.remote)
                 opened = True
                 try:
@@ -117,7 +134,7 @@ class DeviceTransport:
                 await stream.ack.wait()
                 return
             async with device_connection(self.serial, self.transport) as (reader, writer):
-                await self.ws.send(stream.activity)
+                await self.report_activity(stream)
                 await request(reader, writer, name)
                 stream.writer = writer
                 await self.send(b"OKAY", stream.local, stream.remote)
@@ -133,7 +150,7 @@ class DeviceTransport:
     async def download(self, stream, reader):
         while data := await reader.read(self.max_payload):
             stream.ack.clear()
-            await self.ws.send(stream.activity)
+            await self.report_activity(stream)
             await self.send(b"WRTE", stream.local, stream.remote, data)
             await stream.ack.wait()
 
@@ -141,7 +158,7 @@ class DeviceTransport:
         while True:
             data = await stream.incoming.get()
             if data:
-                await self.ws.send(stream.activity)
+                await self.report_activity(stream)
             stream.writer.write(data)
             try:
                 await stream.writer.drain()
@@ -166,7 +183,7 @@ class DeviceTransport:
         if self.closing:
             writer.close()
             return
-        stream = Stream(next(self.ids), 0, writer=writer, task=asyncio.current_task())
+        stream = Stream(next(self.ids), 0, writer=writer, task=asyncio.current_task(), service_type="reverse")
         self.streams[stream.local] = stream
         try:
             # This OPEN is handled by the caller's own ADB server.

@@ -11,6 +11,15 @@ from .activity import is_read_only_shell
 MAX_OUTPUT = 8 * 1024 * 1024
 COMMAND_SECONDS = 20
 _DEVTOOLS_SOCKET = re.compile(rb"localabstract:(?:webview|chrome)_devtools_remote(?:_[A-Za-z0-9_.-]+)?")
+_READ_ONLY_SERVICES = {
+    b"jdwp", b"track-jdwp", b"track-app", b"reverse:list-forward",
+    b"exec:screencap -p", b"exec:screencap '-p'",
+}
+_READ_ONLY_SHELL = re.compile(
+    rb"(?:getprop(?:[ \t]+[A-Za-z0-9_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_][A-Za-z0-9_-]*)*)?"
+    rb"|pm[ \t]+list[ \t]+packages(?:[ \t]+-3)?"
+    rb"|dumpsys[ \t]+(?:activity[ \t]+activities|window[ \t]+windows|webviewupdate))"
+)
 
 
 def is_local_emulator(serial: str) -> bool:
@@ -47,10 +56,12 @@ def allowed_service(service: str) -> bool:
 
 
 def is_read_only_service(name: bytes) -> bool:
-    if name in (b"reverse:list-forward", b"exec:screencap -p") or _DEVTOOLS_SOCKET.fullmatch(name):
+    if name in _READ_ONLY_SERVICES or _DEVTOOLS_SOCKET.fullmatch(name):
         return True
     service, separator, command = name.partition(b":")
-    return bool(separator and service.split(b",", 1)[0] in (b"shell", b"exec") and is_read_only_shell(command))
+    if not separator or service.split(b",", 1)[0] not in (b"shell", b"exec"):
+        return False
+    return is_read_only_shell(command) or _READ_ONLY_SHELL.fullmatch(command.strip(b" \t")) is not None
 
 
 @asynccontextmanager
