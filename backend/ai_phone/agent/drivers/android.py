@@ -27,6 +27,7 @@ from PIL import Image
 from adbutils import AdbDevice, adb
 from loguru import logger
 
+from ai_phone.ai_connect.android import is_forwarded_adb, is_local_emulator
 from ai_phone.config import get_settings
 
 from .base import AlbumSaveResult, BaseDriver, DeviceInfo
@@ -794,7 +795,7 @@ class AndroidDriver(BaseDriver):
 # 设备发现
 # ----------------------------------------------------------------------
 def list_android_devices(
-    include_offline: bool = False, *, ignore_network_adb: bool = False
+    include_offline: bool = False, *, ignore_network_adb: bool = False, exclude_forwarded_adb: bool = False,
 ) -> List[DeviceInfo]:
     """扫描 adb 当前识别到的设备，返回 DeviceInfo 列表。
 
@@ -803,9 +804,11 @@ def list_android_devices(
     """
     infos: List[DeviceInfo] = []
     try:
-        devices = adb.list(extended=True) if ignore_network_adb else adb.list()
+        devices = adb.list(extended=True) if ignore_network_adb or exclude_forwarded_adb else adb.list()
         for d in devices:
-            if ignore_network_adb and not (d.tags.get("usb") or re.fullmatch(r"emulator-[0-9]+", d.serial)):
+            if exclude_forwarded_adb and is_forwarded_adb(d.serial, d.tags):
+                continue
+            if ignore_network_adb and not (d.tags.get("usb") or is_local_emulator(d.serial)):
                 continue
             if d.state != "device":
                 if include_offline:

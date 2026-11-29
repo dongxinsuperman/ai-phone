@@ -12,7 +12,10 @@ from loguru import logger
 from websockets.exceptions import ConnectionClosed
 
 from .activity import RENEW_ACTIVITY, WRITE_ACTIVITY
-from .android import adb_connection, device_connection, is_read_only_service, local_inventory, read_string, request
+from .android import (
+    ADB_PROXY_DEVICE_PREFIX, adb_connection, device_connection, is_read_only_service, local_inventory, read_string,
+    request,
+)
 
 
 HEADER = struct.Struct("<4s5I")
@@ -95,8 +98,10 @@ class DeviceTransport:
         if props.get("transport_id") != str(self.transport):
             raise ValueError("本次占用的 ADB 连接已变化")
         banner = "".join(f"ro.product.{prop}={props[key]};"
-                         for prop, key in (("name", "product"), ("model", "model"), ("device", "device"))
+                         for prop, key in (("name", "product"), ("model", "model"))
                          if key in props)
+        # ADB exposes this standard banner field as the device tag in host:devices-l.
+        banner += f"ro.product.device={ADB_PROXY_DEVICE_PREFIX}{props.get('device', '')};"
         async with asyncio.timeout(5), adb_connection() as (reader, writer):
             await request(reader, writer, f"host-serial:{self.serial}:features")
             # Device services pass through. The bridge uses one acknowledged packet per stream.

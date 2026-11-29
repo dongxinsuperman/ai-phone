@@ -124,9 +124,11 @@ def list_all_devices(include_offline: bool = False) -> List[DeviceInfo]:
     snapshot and marks it untrusted; lifecycle code must check instance/process
     evidence, not interpret a missing discovery result as a shutdown.
     """
-    android_scanner = list_android_devices
-    if get_settings().android_ignore_network_adb:
-        android_scanner = partial(list_android_devices, ignore_network_adb=True)
+    android_scanner = partial(
+        list_android_devices,
+        ignore_network_adb=get_settings().android_ignore_network_adb,
+        exclude_forwarded_adb=True,
+    )
     scanners = (
         ("android", android_scanner),
         ("ios", list_ios_devices),

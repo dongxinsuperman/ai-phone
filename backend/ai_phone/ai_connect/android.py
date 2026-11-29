@@ -10,6 +10,7 @@ from .activity import is_read_only_shell
 
 MAX_OUTPUT = 8 * 1024 * 1024
 COMMAND_SECONDS = 20
+ADB_PROXY_DEVICE_PREFIX = "ai_phone_adb_proxy_"
 _DEVTOOLS_SOCKET = re.compile(rb"localabstract:(?:webview|chrome)_devtools_remote(?:_[A-Za-z0-9_.-]+)?")
 _READ_ONLY_SERVICES = {
     b"jdwp", b"track-jdwp", b"track-app", b"reverse:list-forward",
@@ -28,6 +29,13 @@ def is_local_emulator(serial: str) -> bool:
 
 def is_network_adb(serial: str) -> bool:
     return ":" in serial or "._adb-" in serial
+
+
+def is_forwarded_adb(serial: str, tags: dict[str, str]) -> bool:
+    """Identify leased ADB proxies from the local adb server before opening a device."""
+    if tags.get("usb") or is_local_emulator(serial):
+        return False
+    return tags.get("device", "").startswith(ADB_PROXY_DEVICE_PREFIX)
 
 
 def hardware_serial(value) -> str | None:

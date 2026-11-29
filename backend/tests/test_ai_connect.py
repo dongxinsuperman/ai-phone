@@ -469,6 +469,58 @@ async def test_native_tunnels_route_to_two_agents_and_revoke_one_phone(client, a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("version", "device_code"), [(0x01000000, ""), (0x01000001, "emu64a")])
+async def test_adb_connect_marks_the_proxy_in_its_device_banner(monkeypatch, version, device_code):
+    from ai_phone.ai_connect import native
+
+    props = {"transport_id": "3", "product": "aosp", "model": "Test_Phone"}
+    if device_code:
+        props["device"] = device_code
+
+    async def local_inventory(serials):
+        assert serials == {"A"}
+        return {"A": props}
+
+    reply = asyncio.StreamReader()
+    reply.feed_data(b"OKAY" + native.adb_string(b"shell_v2,delayed_ack,cmd"))
+    requests, sent = [], []
+
+    async def drain():
+        pass
+
+    @asynccontextmanager
+    async def adb_connection():
+        yield reply, SimpleNamespace(write=requests.append, drain=drain)
+
+    async def handshake_packet():
+        payload = b"host::\0"
+        magic = int.from_bytes(b"CNXN", "little") ^ 0xffffffff
+        yield native.HEADER.pack(b"CNXN", version, 131072, len(payload), sum(payload), magic) + payload
+
+    async def record_sent(data):
+        sent.append(data)
+
+    class Wire:
+        __aiter__ = staticmethod(handshake_packet)
+        send = staticmethod(record_sent)
+
+    monkeypatch.setattr(native, "local_inventory", local_inventory)
+    monkeypatch.setattr(native, "adb_connection", adb_connection)
+    await native.DeviceTransport(Wire(), "A", 3).run()
+
+    assert requests == [native.adb_string(b"host-serial:A:features")]
+    packet, = sent
+    banner = packet[native.HEADER.size:]
+    checksum = sum(banner) if version == 0x01000000 else 0
+    magic = int.from_bytes(b"CNXN", "little") ^ 0xffffffff
+    assert native.HEADER.unpack_from(packet) == (b"CNXN", version, native.CHUNK, len(banner), checksum, magic)
+    assert banner == (
+        "device::ro.product.name=aosp;ro.product.model=Test_Phone;"
+        f"ro.product.device=ai_phone_adb_proxy_{device_code};features=shell_v2,cmd;\0"
+    ).encode()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("service", "renew_activity", "event"), [
     (b"localabstract:webview_devtools_remote_1234", True, "renew"),
     (b"shell,v2,raw:cat /proc/net/unix", True, "renew"),
@@ -481,6 +533,8 @@ async def test_native_tunnels_route_to_two_agents_and_revoke_one_phone(client, a
     (b"unknown-sensitive-prefix:sensitive-parameter", True, "request"),
     (b"shell:am start -n com.example/.Main", True, "request"),
     (b"shell:pm clear com.example", True, "request"),
+    (b"shell:echo ok", True, "request"),
+    (b"shell:dumpsys power | grep Display", True, "request"),
     (b"shell:cat /proc/net/unix; input tap 4 5", True, "request"),
     (b"shell:cat /proc/net/unix > /data/local/tmp/output", True, "request"),
 ])
