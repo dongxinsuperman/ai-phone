@@ -357,7 +357,9 @@ async def _dispatch(
     if t == P.MSG_PONG or t == P.MSG_PING:
         # Agent 可选的心跳；收到也回一个
         if t == P.MSG_PING:
-            await hub.send_to_agent(agent_id, {"type": P.MSG_PONG, "ts": msg.get("ts")})
+            await hub.send_to_agent(agent_id, lambda: {
+                "type": P.MSG_PONG, "ts": msg.get("ts"), "server_time": time.time(),
+            })
         return
 
     if t == P.MSG_HELLO:

@@ -75,6 +75,7 @@ async def _reply(client, message: dict) -> None:
 
 
 async def handle(client, message: dict) -> None:
-    task = asyncio.create_task(_reply(client, {**message, "deadline": received_deadline(message)}))
+    deadline = received_deadline(message, server_clock=getattr(client, "server_clock", None))
+    task = asyncio.create_task(_reply(client, {**message, "deadline": deadline}))
     _pending.add(task)
     task.add_done_callback(_pending.discard)

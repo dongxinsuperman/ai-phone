@@ -83,7 +83,10 @@ async def test_agent_android_discovery_excludes_proxies(monkeypatch, ignore_netw
     monkeypatch.setattr(android.adb, "device", adb_device)
 
     def make_driver(serial, *, setup_power):
-        return SimpleNamespace(_read_device_info=lambda: (DeviceInfo(serial=serial, platform="android"), True))
+        return SimpleNamespace(
+            window_size=lambda: (1080, 2400),
+            _read_device_identity=lambda: (DeviceInfo(serial=serial, platform="android"), True),
+        )
 
     monkeypatch.setattr(android, "AndroidDriver", make_driver)
     devices = drivers.list_all_devices(include_offline=True)
@@ -142,7 +145,10 @@ def test_android_discovery_caches_only_current_online_transports(monkeypatch):
                 power_setups.append(device)
                 android._STAY_AWAKE_DONE.add(device[0])
 
-        def _read_device_info(self):
+        def window_size(self):
+            return 1080, 2400
+
+        def _read_device_identity(self):
             reads.append(self.device)
             return DeviceInfo(self.device[0], "android", model=f"scan-{len(reads)}", extra={"serial": "hw"}), True
 
@@ -175,8 +181,9 @@ def test_android_discovery_caches_only_current_online_transports(monkeypatch):
     assert all(args.kwargs == {"extended": True} for args in adb_list.call_args_list)
 
 
-def test_android_cold_discovery_reads_concurrently_in_bounded_batches(monkeypatch):
+def test_android_discovery_reads_cold_and_cached_transports_concurrently(monkeypatch):
     barrier = threading.Barrier(2)
+    size_reads = Mock()
     rows = [AdbDeviceInfo(f"phone-{i}", "device", {"transport_id": str(i)}) for i in range(1, 5)]
     monkeypatch.setattr(android, "_DISCOVERY_INFO", {})
     monkeypatch.setattr(android, "_DISCOVERY_WORKERS", 2)
@@ -184,15 +191,67 @@ def test_android_cold_discovery_reads_concurrently_in_bounded_batches(monkeypatc
     monkeypatch.setattr(android, "AdbDevice", lambda client, *, serial, transport_id: serial)
 
     def driver(serial, **_):
-        def read():
+        def read_size():
             barrier.wait(1)
-            return DeviceInfo(serial, "android"), True
-        return SimpleNamespace(_read_device_info=read)
+            size_reads(serial)
+            return 1080, 2400
+        return SimpleNamespace(
+            window_size=read_size, _read_device_identity=lambda: (DeviceInfo(serial, "android"), True),
+        )
 
     monkeypatch.setattr(android, "AndroidDriver", driver)
-    assert [(info.serial, info.status) for info in android.list_android_devices()] == [
-        (row.serial, "online") for row in rows
-    ]
+    for _ in range(2):
+        assert [(info.serial, info.status) for info in android.list_android_devices()] == [
+            (row.serial, "online") for row in rows
+        ]
+    assert size_reads.call_count == 8
+
+
+async def test_android_discovery_publishes_folded_size_change_on_same_transport(monkeypatch):
+    rows = [AdbDeviceInfo("foldable", "device", {"transport_id": "7"})]
+    device = SimpleNamespace(
+        serial="foldable",
+        getprop=Mock(return_value="static"),
+        window_size=Mock(side_effect=[
+            SimpleNamespace(width=1080, height=2400),
+            SimpleNamespace(width=1768, height=2208),
+            OSError("size probe failed"),
+            SimpleNamespace(width=2208, height=1768),
+        ]),
+    )
+    open_transport = Mock(return_value=device)
+    monkeypatch.setattr(android, "_DISCOVERY_INFO", {})
+    monkeypatch.setattr(android, "get_settings", lambda: SimpleNamespace(android_setup_stay_awake=False))
+    monkeypatch.setattr(android.adb, "list", lambda *, extended: rows)
+    monkeypatch.setattr(android, "AdbDevice", open_transport)
+
+    client = AgentWSClient(
+        "ws://unused", "unused", "agent", "test",
+        device_provider=lambda: [info.to_dict() for info in android.list_android_devices()],
+    )
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(client, "send", send)
+    await client._on_connected()
+    initial, = send.await_args.args[0]["devices"]
+    assert (initial["screen_width"], initial["screen_height"]) == (1080, 2400)
+    initial_property_reads = device.getprop.call_args_list.copy()
+    assert initial_property_reads
+
+    assert await client._refresh_snapshot(force=False)
+    changed, = send.await_args.args[0]["devices"]
+    assert (changed["screen_width"], changed["screen_height"]) == (1768, 2208)
+    assert changed["serial"] == initial["serial"]
+
+    assert not await client._refresh_snapshot(force=False)  # Size probe fell back without going offline.
+    assert client._last_devices == [changed]
+    assert send.await_count == 2
+
+    assert await client._refresh_snapshot(force=False)
+    recovered, = send.await_args.args[0]["devices"]
+    assert (recovered["screen_width"], recovered["screen_height"]) == (2208, 1768)
+    assert device.getprop.call_args_list == initial_property_reads
+    assert device.window_size.call_count == 4
+    assert [call.kwargs["transport_id"] for call in open_transport.call_args_list] == [7] * 4
 
 
 def test_android_discovery_retries_a_partial_metadata_read(monkeypatch):

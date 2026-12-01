@@ -42,13 +42,34 @@ def _finite_number(value) -> float | None:
         return None
 
 
-def received_deadline(message: dict) -> OperationDeadline | None:
+@dataclass(frozen=True, slots=True)
+class ServerClockSample:
+    offset: float
+    rtt: float
+    sampled_at: float
+
+    @classmethod
+    def from_pong(cls, server_time, sent_at: float, received_at: float) -> ServerClockSample | None:
+        wall_time = _finite_number(server_time)
+        rtt = received_at - sent_at
+        if wall_time is None or not 0 <= rtt <= 1.0:
+            return None
+        # The Server replied after the ping was sent, so this bounds its clock offset from above.
+        return cls(wall_time - sent_at, rtt, received_at)
+
+
+def received_deadline(message: dict, *, server_clock: ServerClockSample | None = None) -> OperationDeadline | None:
     deadline = message.get("deadline")
     if isinstance(deadline, OperationDeadline):
         return deadline  # Already stamped in the receive lane, before work was queued.
     budget = _finite_number(message.get("timeout_sec"))
+    wall_deadline = _finite_number(deadline)
     if budget is not None and budget > 0:
         # The longest unified operation is a 20-second mobile observation.
-        return OperationDeadline.after(max(0.001, min(20.0, budget)))
-    wall_deadline = _finite_number(deadline)
+        remaining = max(0.001, min(20.0, budget))
+        now = time.monotonic()
+        if server_clock is not None and wall_deadline is not None:
+            peer_remaining = wall_deadline - (now + server_clock.offset)
+            remaining = min(remaining, peer_remaining)
+        return OperationDeadline(now + remaining)
     return OperationDeadline.local(wall_deadline) if wall_deadline is not None else None

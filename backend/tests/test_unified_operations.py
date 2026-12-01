@@ -3,6 +3,7 @@ import asyncio
 import io
 import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from adbutils import AdbDeviceInfo
@@ -54,6 +55,41 @@ async def test_android_timeout_starts_on_receipt_and_ignores_wall_clock(monkeypa
         assert result["ok"] is False and result["status"] == 409 and not timeouts
 
 
+@pytest.mark.parametrize("wall_skew", [-18.0, 12.0])
+async def test_calibrated_android_deadline_rejects_a_late_action_before_adb(monkeypatch, wall_skew):
+    server_offset = 1000.0
+    clock = SimpleNamespace(mono=50.2)
+    monkeypatch.setattr(operation_deadline, "time", SimpleNamespace(
+        monotonic=lambda: clock.mono, time=lambda: clock.mono + server_offset + wall_skew,
+    ))
+    # The Server timestamps the pong immediately: 0 ms outbound, 900 ms inbound.
+    sent_at = 40.0
+    clock_sample = operation_deadline.ServerClockSample.from_pong(server_offset + sent_at, sent_at, sent_at + .9)
+    assert clock_sample is not None
+    transport = Mock(return_value=7)
+    shell = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(unified_operations, "device_transport", transport)
+    monkeypatch.setattr(unified_operations.adb, "device", lambda **_: SimpleNamespace(shell2=shell))
+    replies = asyncio.Queue()
+    client = SimpleNamespace(server_clock=clock_sample, send=replies.put)
+    operation = {
+        "serial": "phone", "action": "home", "transport": 7,
+        "deadline": 1060.0, "timeout_sec": 10.0,
+    }
+
+    await unified_operations.handle(client, {**operation, "request_id": "on-time"})
+    assert (await asyncio.wait_for(replies.get(), 2))["ok"]
+    shell.assert_called_once_with(["input", "keyevent", "KEYCODE_HOME"], timeout=pytest.approx(9.8), v2=True)
+    transport.assert_called_once_with("phone")
+
+    clock.mono = 60.001
+    await unified_operations.handle(client, {**operation, "request_id": "late"})
+    result = await asyncio.wait_for(replies.get(), 2)
+    assert result["ok"] is False and result["status"] == 409 and "过期" in result["error"]
+    transport.assert_called_once_with("phone")
+    assert shell.call_count == 1
+
+
 def test_unified_timeout_clamps_new_values_and_accepts_legacy_wall_deadlines(monkeypatch):
     clock = SimpleNamespace(mono=10.0, wall=1000.0)
     monkeypatch.setattr(operation_deadline, "time", SimpleNamespace(
@@ -64,6 +100,9 @@ def test_unified_timeout_clamps_new_values_and_accepts_legacy_wall_deadlines(mon
         assert legacy.remaining() == 5
     assert operation_deadline.received_deadline({"timeout_sec": 3600}).remaining() == 20
     assert operation_deadline.received_deadline({"timeout_sec": .0000001}).remaining() == pytest.approx(.001)
+    assert operation_deadline.received_deadline(
+        {"deadline": 1005.0}, server_clock=operation_deadline.ServerClockSample(offset=2000, rtt=0, sampled_at=10),
+    ).remaining() == 5
     monkeypatch.setattr(unified_operations, "device_transport", lambda _serial: 7)
     assert unified_operations.execute({"serial": "phone", "action": "bind", "deadline": 1005})["transport"] == 7
     with pytest.raises(unified_operations.OperationError, match="过期"):
@@ -71,7 +110,8 @@ def test_unified_timeout_clamps_new_values_and_accepts_legacy_wall_deadlines(mon
 
 
 @pytest.mark.parametrize("channel", ["ios_sim", "ios_usb", "harmony"])
-async def test_mobile_transports_share_the_receive_time_budget(monkeypatch, channel):
+@pytest.mark.parametrize("late", [False, True])
+async def test_mobile_transports_share_the_receive_time_budget(monkeypatch, channel, late):
     clock = SimpleNamespace(mono=50.0, wall=100_000.0)
     monkeypatch.setattr(operation_deadline, "time", SimpleNamespace(
         monotonic=lambda: clock.mono, time=lambda: clock.wall,
@@ -87,7 +127,10 @@ async def test_mobile_transports_share_the_receive_time_budget(monkeypatch, chan
     async def send(result):
         reply.set_result(result)
 
+    device_calls = []
+
     def device_operation(message):
+        device_calls.append("operation")
         adapter = harmony_sim_observation if channel == "harmony" else ios_sim_observation
         return {"remaining": adapter._remaining(message["deadline"])}
 
@@ -95,6 +138,7 @@ async def test_mobile_transports_share_the_receive_time_budget(monkeypatch, chan
         message.update(type=P.MSG_IOS_USB_OPERATION, transport=7)
 
         async def usb_devices(serials):
+            device_calls.append("usb_lookup")
             assert serials == {serial}
             return {serial: SimpleNamespace(devid=7)}
 
@@ -104,11 +148,18 @@ async def test_mobile_transports_share_the_receive_time_budget(monkeypatch, chan
         monkeypatch.setattr(mobile_sim_operations, "_adapter", lambda _platform: SimpleNamespace(
             execute=device_operation,
         ))
-    await mobile_sim_operations.handle(SimpleNamespace(send=send), message)
+    client = SimpleNamespace(send=send)
+    if late:
+        client.server_clock = operation_deadline.ServerClockSample(offset=151.0, rtt=.2, sampled_at=49)
+    await mobile_sim_operations.handle(client, message)
     clock.mono += 2
     clock.wall += 200_000
     result = await asyncio.wait_for(reply, 2)
-    assert result["ok"] and result["remaining"] == 3.0
+    if late:
+        assert result["ok"] is False and result["status"] == (504 if channel == "ios_usb" else 409)
+        assert not device_calls
+    else:
+        assert result["ok"] and result["remaining"] == 3.0
 
 
 @pytest.mark.parametrize("expires_in_queue", [False, True])

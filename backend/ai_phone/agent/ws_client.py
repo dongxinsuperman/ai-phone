@@ -27,6 +27,8 @@ from websockets.exceptions import ConnectionClosed
 
 from ai_phone.shared import protocol as P
 
+from .operation_deadline import ServerClockSample
+
 Handler = Callable[["AgentWSClient", Dict[str, Any]], Awaitable[None]]
 ConnectHandler = Callable[["AgentWSClient"], Awaitable[None]]
 # 每轮设备重扫后回调，带上当前在线 serial 集合（复用 rescan 节拍，零额外扫描）。
@@ -35,6 +37,7 @@ DeviceProvider = Callable[[], List[Dict[str, Any]]]  # 无参，返回 device di
 
 _BACKOFF_STEPS = (1.0, 2.0, 5.0, 10.0, 15.0)
 _DEFAULT_AGENT_WS_PATH = "/ws/agent"
+_PENDING_CLOCK_PINGS_LIMIT = 64
 
 # Only VM control work leaves the receive lane. Run, input, mirror and config
 # handlers keep their existing ordering. A lane is one VM, or one platform's
@@ -62,6 +65,22 @@ class _ConnectionTrace:
     heartbeats: dict[tuple[str, str], float] = field(default_factory=dict)
     error: BaseException | None = None
     send_error: Exception | None = None
+    pending_pings: dict[float, float] = field(default_factory=dict)
+    server_clock: ServerClockSample | None = None
+
+    def record_pong(self, message: dict, received_at: float) -> None:
+        ping_ts = message.get("ts")
+        if type(ping_ts) not in (int, float):
+            return
+        sent_at = self.pending_pings.pop(ping_ts, None)
+        if sent_at is None:
+            return
+        sample = ServerClockSample.from_pong(message.get("server_time"), sent_at, received_at)
+        if sample is None:
+            return
+        current = self.server_clock
+        if current is None or received_at - current.sampled_at >= 60.0 or sample.rtt <= current.rtt:
+            self.server_clock = sample
 
     def log_exit(self, agent_id: str, ws: Any) -> None:
         now = time.monotonic()
@@ -148,6 +167,11 @@ class AgentWSClient:
     _vm_probe_slots: Optional[asyncio.Semaphore] = field(default=None, init=False, repr=False)
     _vm_status_outbox: Dict[tuple, Dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
     _vm_terminal_operations: Dict[tuple, None] = field(default_factory=dict, init=False, repr=False)
+
+    @property
+    def server_clock(self) -> ServerClockSample | None:
+        trace = self._connection_trace
+        return trace.server_clock if trace is not None else None
 
     def _ensure_events(self) -> None:
         """在 running loop 里创建 Event，保证它们绑在正确的 loop 上。"""
@@ -411,6 +435,11 @@ class AgentWSClient:
             devices = await asyncio.to_thread(self.device_provider)
             cur = {d.get("serial") for d in devices if d.get("serial")}
             changed = cur != self._last_serials
+            previous_sizes = _android_screen_sizes(self._last_devices)
+            size_changed = any(
+                width and height and serial in previous_sizes and (width, height) != previous_sizes[serial]
+                for serial, (width, height) in _android_screen_sizes(devices).items()
+            )
             if changed:
                 logger.info("设备集合变化 {} → {}", sorted(self._last_serials), sorted(cur))
             self._last_serials = cur
@@ -419,7 +448,7 @@ class AgentWSClient:
             # A canceled session may leave the native scan finishing during
             # reconnect. Only the new connection's requested follow-up may
             # publish there; never send the old session's snapshot first.
-            if (changed or force) and self._ws is scanned_ws:
+            if (changed or size_changed or force) and self._ws is scanned_ws:
                 sent = await self._send_hello(devices, initial=initial)
         return sent
 
@@ -467,6 +496,8 @@ class AgentWSClient:
                 await self.send({"type": P.MSG_PONG, "ts": msg.get("ts")})
                 continue
             if t == P.MSG_PONG:
+                if trace is not None:
+                    trace.record_pong(msg, trace.received_at)
                 continue
             handler = self.handlers.get(t)
             if handler is None:
@@ -597,11 +628,24 @@ class AgentWSClient:
         task.add_done_callback(finished)
 
     async def _ping_loop(self) -> None:
-        while True:
-            await asyncio.sleep(self.ping_interval)
-            if self._ws is None:
-                return
-            await self.send({"type": P.MSG_PING, "ts": time.time()})
+        trace = self._connection_trace
+        while self._ws is not None:
+            ping_ts = time.time()
+            if trace is not None:
+                # Register before awaiting send so an immediate reply can be matched.
+                trace.pending_pings[ping_ts] = time.monotonic()
+                if len(trace.pending_pings) > _PENDING_CLOCK_PINGS_LIMIT:
+                    del trace.pending_pings[next(iter(trace.pending_pings))]
+            sent = await self.send({"type": P.MSG_PING, "ts": ping_ts})
+            if not sent and trace is not None:
+                trace.pending_pings.pop(ping_ts, None)
+            if trace is None or trace.server_clock is not None:
+                await asyncio.sleep(self.ping_interval)
+                continue
+            retry_interval = min(2.0, self.ping_interval)
+            await asyncio.sleep(retry_interval)
+            if trace.server_clock is not None and retry_interval < self.ping_interval:
+                await asyncio.sleep(self.ping_interval - retry_interval)
 
     async def _rescan_loop(self) -> None:
         if self.device_provider is None:
@@ -637,6 +681,13 @@ class AgentWSClient:
 
 
 # --------------------------------------------------------------------- helpers
+
+def _android_screen_sizes(devices: List[Dict[str, Any]]) -> dict[str, tuple[int | None, int | None]]:
+    return {
+        d["serial"]: (d.get("screen_width"), d.get("screen_height"))
+        for d in devices if d.get("platform") == "android" and d.get("serial")
+    }
+
 
 def _consume_task_error(task: asyncio.Task) -> None:
     if not task.cancelled():

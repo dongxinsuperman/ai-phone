@@ -21,7 +21,7 @@ import shlex
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
 from typing import List, Optional, Tuple
@@ -771,9 +771,12 @@ class AndroidDriver(BaseDriver):
     # 基础信息
     # ------------------------------------------------------------------
     def device_info(self) -> DeviceInfo:
-        return self._read_device_info()[0]
+        width, height = self.window_size()
+        info, _ = self._read_device_identity()
+        info.screen_width, info.screen_height = width, height
+        return info
 
-    def _read_device_info(self) -> tuple[DeviceInfo, bool]:
+    def _read_device_identity(self) -> tuple[DeviceInfo, bool]:
         complete = True
 
         def _prop(name: str) -> str:
@@ -784,7 +787,6 @@ class AndroidDriver(BaseDriver):
                 complete = False
                 return ""
 
-        width, height = self.window_size()
         # An emulator's synthetic serial can repeat across instances. Its own
         # registered serial already identifies it without a wireless alias.
         virtual = re.fullmatch(r"emulator-[0-9]+", self.serial) or _prop("ro.kernel.qemu") == "1"
@@ -794,8 +796,6 @@ class AndroidDriver(BaseDriver):
             brand=_prop("ro.product.brand"),
             model=_prop("ro.product.model"),
             os_version=_prop("ro.build.version.release"),
-            screen_width=width,
-            screen_height=height,
             status="online",
             extra={} if virtual else {"adb_hardware_serial": _prop("ro.serialno")},
         )
@@ -805,8 +805,14 @@ class AndroidDriver(BaseDriver):
 # ----------------------------------------------------------------------
 # 设备发现
 # ----------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class _DiscoveryEntry:
+    identity: DeviceInfo
+    last_size: tuple[int, int]
+
+
 _DISCOVERY_LOCK = Lock()
-_DISCOVERY_INFO: dict[tuple[str, int], DeviceInfo] = {}
+_DISCOVERY_INFO: dict[tuple[str, int], _DiscoveryEntry] = {}
 _DISCOVERY_WORKERS = 4
 
 
@@ -829,7 +835,7 @@ def list_android_devices(
         setup_power = bool(get_settings().android_setup_stay_awake)
         infos: list[DeviceInfo | None] = [None] * len(devices)
         live_keys = set()
-        cold = []
+        online = []
         for index, d in enumerate(devices):
             if exclude_forwarded_adb and is_forwarded_adb(d.serial, d.tags):
                 continue
@@ -847,38 +853,44 @@ def list_android_devices(
                 key = (d.serial, transport)
                 live_keys.add(key)
                 cached = _DISCOVERY_INFO.get(key)
-            if cached is not None and (not setup_power or d.serial in _STAY_AWAKE_DONE):
-                infos[index] = deepcopy(cached)  # VM managers may decorate their snapshot in place.
-            else:
-                cold.append((index, d.serial, transport, cached))
+            online.append((index, d.serial, transport, cached))
 
         for key in _DISCOVERY_INFO.keys() - live_keys:
             del _DISCOVERY_INFO[key]
 
-        def read_info(job):
+        def read_info(job) -> tuple[DeviceInfo, _DiscoveryEntry | None]:
             _, serial, transport, cached = job
             try:
                 # Target the listed transport so a reconnected serial cannot fill the old cache entry.
                 device = (AdbDevice(adb, serial=serial, transport_id=transport)
                           if transport is not None else adb.device(serial=serial))
                 driver = AndroidDriver(device, setup_power=setup_power)
-                return (cached, True) if cached is not None else driver._read_device_info()
+                if cached is not None:
+                    # window_size first probes live ADB, then can reuse this transport's last size.
+                    driver._last_window_size = cached.last_size
+                width, height = driver.window_size()
+                identity, complete = (
+                    (cached.identity, True) if cached is not None else driver._read_device_identity()
+                )
+                # VM managers may decorate the returned snapshot in place.
+                info = replace(identity, screen_width=width, screen_height=height, extra=dict(identity.extra))
+                return info, _DiscoveryEntry(identity, (width, height)) if complete else None
             except Exception as exc:  # noqa: BLE001
                 logger.warning("读取设备 {} 信息失败: {}", serial, exc)
                 return DeviceInfo(
                     serial=serial, platform="android",
                     status="unauthorized" if "unauthorized" in str(exc).lower() else "offline",
-                ), False
+                ), None
 
-        if len(cold) > 1:
+        if len(online) > 1:
             with ThreadPoolExecutor(max_workers=_DISCOVERY_WORKERS, thread_name_prefix="android-discovery") as pool:
-                snapshots = list(pool.map(read_info, cold))
+                snapshots = list(pool.map(read_info, online))
         else:
-            snapshots = list(map(read_info, cold))
-        for (index, serial, transport, _), (info, complete) in zip(cold, snapshots):
+            snapshots = list(map(read_info, online))
+        for (index, serial, transport, _), (info, entry) in zip(online, snapshots):
             if transport is not None:
-                if complete and info.status == "online":
-                    _DISCOVERY_INFO[(serial, transport)] = deepcopy(info)
+                if entry is not None:
+                    _DISCOVERY_INFO[(serial, transport)] = entry
                 else:
                     _DISCOVERY_INFO.pop((serial, transport), None)
             infos[index] = info

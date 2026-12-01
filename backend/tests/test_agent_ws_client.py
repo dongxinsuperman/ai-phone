@@ -45,6 +45,99 @@ async def receive_messages(client):
         await client._recv_loop()
 
 
+@pytest.mark.parametrize(("rtt", "server_time", "matches", "valid"), [
+    (.25, 200.125, True, True),
+    (1.0, 200.5, True, True),
+    (0, 200.0, True, True),
+    (1.01, 200.0, True, False),
+    (4.9, 200.0, True, False),
+    (-.01, 200.0, True, False),
+    (.25, 200.0, False, False),
+    (.25, None, True, False),
+    (.25, float("inf"), True, False),
+])
+async def test_first_ping_calibrates_from_a_valid_matching_pong(monkeypatch, rtt, server_time, matches, valid):
+    clock = SimpleNamespace(mono=50.0)
+    monkeypatch.setattr(ws_client_module, "time", SimpleNamespace(
+        monotonic=lambda: clock.mono, time=lambda: 182.0,
+    ))
+    client = make_client(ping_interval=60)
+    client._connection_trace = ws_client_module._ConnectionTrace(1, clock.mono)
+    client._ws = ws = MessageWs([])
+    ping_task = asyncio.create_task(client._ping_loop())
+    try:
+        await asyncio.sleep(0)
+        assert ws.sent == [{"type": P.MSG_PING, "ts": 182.0}]
+        clock.mono += rtt
+        pong = {"type": P.MSG_PONG, "ts": 182.0 if matches else 181.0}
+        if server_time is not None:
+            pong["server_time"] = server_time
+        ws.messages = iter([pong])
+        await receive_messages(client)
+        if valid:
+            assert client.server_clock.offset == pytest.approx(server_time - 50.0)
+            assert client.server_clock.rtt == pytest.approx(rtt)
+            assert client.server_clock.sampled_at == clock.mono
+        else:
+            assert client.server_clock is None
+    finally:
+        ping_task.cancel()
+        await asyncio.gather(ping_task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(("age", "rtt", "replaced"), [
+    (10, .5, False),
+    (10, .25, True),
+    (10, .125, True),
+    (60, .5, True),
+    (10, 4.9, False),
+    (65, 4.9, False),
+])
+def test_pong_refreshes_the_clock_sample_by_rtt_and_age(age, rtt, replaced):
+    trace = ws_client_module._ConnectionTrace(1, 100.0)
+    trace.pending_pings[1] = 100.0
+    trace.record_pong({"ts": 1, "server_time": 1000.0}, 100.25)
+    original = trace.server_clock
+    assert original is not None
+
+    received_at = original.sampled_at + age
+    sent_at = received_at - rtt
+    trace.pending_pings[2] = sent_at
+    trace.record_pong({"ts": 2, "server_time": 900.0 + sent_at}, received_at)
+    if replaced:
+        assert trace.server_clock.rtt == pytest.approx(rtt)
+        assert trace.server_clock.sampled_at == received_at
+    else:
+        assert trace.server_clock is original
+
+
+async def test_ping_retries_quickly_then_resumes_regular_interval(monkeypatch):
+    clock = SimpleNamespace(mono=50.0)
+    client = make_client(ping_interval=15.0)
+    client._connection_trace = trace = ws_client_module._ConnectionTrace(1, clock.mono)
+    client._ws = ws = MessageWs([])
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+        if len(sleeps) == 2:
+            # The first heartbeat yielded no sample. The retry succeeds during its short wait.
+            trace.record_pong({"ts": ws.sent[-1]["ts"], "server_time": 201.0}, clock.mono + .25)
+        clock.mono += delay
+        if len(sleeps) == 4:
+            client._ws = None
+
+    monkeypatch.setattr(ws_client_module, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(ws_client_module, "time", SimpleNamespace(
+        monotonic=lambda: clock.mono, time=lambda: clock.mono + 1000.0,
+    ))
+    await client._ping_loop()
+
+    assert trace.server_clock is not None
+    assert sleeps == [2, 2, 13, 15]
+    assert [ping["ts"] for ping in ws.sent] == [1050, 1052, 1067]
+
+
 @pytest.mark.asyncio
 async def test_rescan_loop_sends_periodic_device_snapshot(monkeypatch):
     class StopLoop(Exception):

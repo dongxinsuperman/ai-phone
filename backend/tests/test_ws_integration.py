@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -134,8 +135,11 @@ def test_agent_ws_logs_client_close_details(ws_app, send_hello):
             with client.websocket_connect(f"/ws/agent?token={token}") as agent:
                 if send_hello:
                     agent.send_json({"type": "hello", "agent_id": "closing-agent", "devices": []})
-                    agent.send_json({"type": "ping"})
-                    _recv_until(agent, "pong")
+                    before_ping = time.time()
+                    agent.send_json({"type": "ping", "ts": 123.0})
+                    pong = _recv_until(agent, "pong")
+                    assert pong["ts"] == 123.0
+                    assert before_ping <= pong["server_time"] <= time.time()
                 agent.close(code=1011, reason="test disconnect")
     finally:
         logger.remove(sink)
