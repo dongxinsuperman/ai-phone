@@ -29,6 +29,7 @@ import os
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image
@@ -1367,6 +1368,18 @@ def _harmony_screen_is_on(hidumper_out: str) -> bool:
 # ----------------------------------------------------------------------
 # 设备发现
 # ----------------------------------------------------------------------
+_FORWARDED_HDC_MISS_LIMIT = 2
+_KNOWN_FORWARDED_HDC: dict[str, int] = {}
+_FORWARDED_HDC_LOCK = threading.Lock()
+_FORWARDED_HDC_SCAN_LOCK = threading.Lock()
+
+
+def known_forwarded_hdc_targets() -> set[str]:
+    """Return a snapshot without waiting for the in-flight HDC scan."""
+    with _FORWARDED_HDC_LOCK:
+        return set(_KNOWN_FORWARDED_HDC)
+
+
 def list_harmony_devices(include_offline: bool = False, *, exclude_forwarded_hdc: bool = False) -> List[DeviceInfo]:
     """扫描 hdc 已识别的鸿蒙设备。
 
@@ -1378,14 +1391,31 @@ def list_harmony_devices(include_offline: bool = False, *, exclude_forwarded_hdc
     if not hdc_available():
         return []
 
-    infos: List[DeviceInfo] = []
-    try:
-        targets = hdc_list_targets()
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("hdc list_targets 失败，跳过鸿蒙扫描: {}", exc)
-        return []
+    with _FORWARDED_HDC_SCAN_LOCK if exclude_forwarded_hdc else nullcontext():
+        try:
+            # A failed HDC query cannot prove an earlier target disconnected.
+            targets = hdc_list_targets(strict=exclude_forwarded_hdc)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("hdc list_targets 失败，跳过鸿蒙扫描: {}", exc)
+            return []
 
-    forwarded = forwarded_hdc_targets(t.serial for t in targets) if exclude_forwarded_hdc else set()
+        forwarded = set()
+        if exclude_forwarded_hdc:
+            connected = {target.serial for target in targets if target.status.lower() == "connected"}
+            probed = forwarded_hdc_targets(target.serial for target in targets)
+            with _FORWARDED_HDC_LOCK:
+                known = _KNOWN_FORWARDED_HDC
+                disconnected = known.keys() - connected
+                remembered = dict.fromkeys(probed & connected, 0)
+                for serial in (known.keys() & connected) - probed:
+                    misses = known[serial] + 1
+                    if misses < _FORWARDED_HDC_MISS_LIMIT:
+                        remembered[serial] = misses
+                forwarded = probed | disconnected | remembered.keys()
+                known.clear()
+                known.update(remembered)
+
+    infos: List[DeviceInfo] = []
     for t in targets:
         if t.serial in forwarded:
             continue
@@ -1513,6 +1543,7 @@ def open_harmony_driver(serial: str, **_kwargs: Any) -> HarmonyDriver:
 __all__ = [
     "HarmonyDriver",
     "prepare_harmony_for_run",
+    "known_forwarded_hdc_targets",
     "list_harmony_devices",
     "open_harmony_driver",
 ]

@@ -79,12 +79,16 @@ except Exception:  # noqa: BLE001
 try:  # pragma: no cover
     from .harmony import (  # noqa: F401
         HarmonyDriver,
+        known_forwarded_hdc_targets,
         list_harmony_devices,
         open_harmony_driver,
     )
     _HARMONY_AVAILABLE = True
 except Exception:  # noqa: BLE001
     HarmonyDriver = None  # type: ignore[assignment]
+
+    def known_forwarded_hdc_targets() -> set[str]:
+        return set()
 
     def list_harmony_devices(  # type: ignore[misc]
         include_offline: bool = False, *, exclude_forwarded_hdc: bool = False,
@@ -204,6 +208,7 @@ __all__ = [
     "list_ios_devices",
     "open_ios_driver",
     "HarmonyDriver",
+    "known_forwarded_hdc_targets",
     "list_harmony_devices",
     "open_harmony_driver",
     "PLATFORM_IOS_SIM",

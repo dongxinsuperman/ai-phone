@@ -1079,7 +1079,7 @@ def _apply_harmony_snapshot_debounce(infos: List[Any]) -> List[Any]:
     连续达到阈值后仍会被正常摘除，这不是永久伪装 online 的兜底。
     """
     from ai_phone.ai_connect.hdc_proxy import forwarded_hdc_targets
-    from .drivers import was_last_device_scan_ok
+    from .drivers import known_forwarded_hdc_targets, was_last_device_scan_ok
 
     non_harmony = [i for i in infos if getattr(i, "platform", None) != "harmony"]
     current = {
@@ -1093,7 +1093,11 @@ def _apply_harmony_snapshot_debounce(infos: List[Any]) -> List[Any]:
     retained = _last_harmony_snapshot.keys() - current.keys()
     if not was_last_device_scan_ok("harmony"):
         retained.update(current)
-    for serial in forwarded_hdc_targets(retained):
+    forwarded = known_forwarded_hdc_targets()
+    unconfirmed = retained - forwarded
+    if unconfirmed:
+        forwarded.update(forwarded_hdc_targets(unconfirmed))
+    for serial in forwarded:
         current.pop(serial, None)
         _last_harmony_snapshot.pop(serial, None)
         _harmony_scan_misses.pop(serial, None)

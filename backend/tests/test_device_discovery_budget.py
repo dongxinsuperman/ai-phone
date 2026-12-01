@@ -25,6 +25,7 @@ def isolated_scanners(monkeypatch):
     monkeypatch.setattr(drivers, "_SCAN_PENDING", {})
     monkeypatch.setattr(drivers, "_SCAN_LAST", {})
     monkeypatch.setattr(drivers, "_SCAN_OK", {})
+    monkeypatch.setattr(harmony, "_KNOWN_FORWARDED_HDC", {})
     for name in (
         "list_android_devices", "list_ios_devices", "list_harmony_devices", "list_ios_simulators"
     ):
@@ -143,11 +144,12 @@ async def test_agent_harmony_discovery_excludes_only_marked_proxy(monkeypatch, t
     monkeypatch.setattr(hdc, "hdc_run", lambda *_, **__: targets)
     monkeypatch.setattr(harmony, "get_settings", lambda: SimpleNamespace(harmony_setup_stay_awake=True))
 
-    def marked(serials):
-        return {proxy}.intersection(serials)
-
-    for module in (harmony, harmony_native, hdc_proxy):
-        monkeypatch.setattr(module, "forwarded_hdc_targets", marked)
+    discovery_probe = Mock(side_effect=[{proxy}, set()])
+    snapshot_probe = Mock(return_value=set())
+    native_probe = Mock(return_value=set())
+    monkeypatch.setattr(harmony, "forwarded_hdc_targets", discovery_probe)
+    monkeypatch.setattr(hdc_proxy, "forwarded_hdc_targets", snapshot_probe)
+    monkeypatch.setattr(harmony_native, "forwarded_hdc_targets", native_probe)
 
     driver = Mock(side_effect=lambda serial, **_: SimpleNamespace(
         device_info=lambda: DeviceInfo(serial, "harmony"),
@@ -172,6 +174,9 @@ async def test_agent_harmony_discovery_excludes_only_marked_proxy(monkeypatch, t
     # An earlier ordinary device may have left a cached row for the same address.
     monkeypatch.setattr(agent_main, "_last_harmony_snapshot", {proxy: DeviceInfo(proxy, "harmony")})
 
+    assert {d.serial for d in drivers.list_all_devices()} == {usb, managed, manual, network}
+    driver.reset_mock()
+
     sent = AsyncMock(return_value=True)
     client = AgentWSClient("ws://unused", "unused", "agent", "test", device_provider=agent_main._device_provider)
     monkeypatch.setattr(client, "send", sent)
@@ -188,6 +193,64 @@ async def test_agent_harmony_discovery_excludes_only_marked_proxy(monkeypatch, t
     assert proxy not in agent_main._last_harmony_snapshot
     assert inventory["type"] == P.MSG_AI_DIRECT_INVENTORY and set(inventory["hdc_devices"]) == expected
     assert harmony_native.inventory(expected | {proxy}) == inventory["hdc_devices"]
+    assert discovery_probe.call_count == 2
+    snapshot_probe.assert_not_called()
+    native_probe.assert_called_with(expected)
+
+
+@pytest.mark.parametrize("disconnect", ["[Empty]", "127.0.0.1:56409 TCP Offline"], ids=["absent", "offline"])
+def test_agent_harmony_keeps_a_proxy_filtered_until_disconnected(monkeypatch, disconnect):
+    proxy = "127.0.0.1:56409"
+    connected = f"{proxy} TCP Connected"
+    hdc_run = Mock(side_effect=[connected, "Connect server failed", connected, disconnect, connected])
+    probe = Mock(side_effect=[{proxy}, set(), set(), set()])
+    driver = Mock(return_value=SimpleNamespace(device_info=lambda: DeviceInfo(proxy, "harmony", model="DevEco")))
+
+    monkeypatch.setattr(drivers, "list_harmony_devices", harmony.list_harmony_devices)
+    monkeypatch.setattr(harmony, "hdc_available", lambda: True)
+    monkeypatch.setattr(harmony, "_HMDRIVER2_AVAILABLE", True)
+    monkeypatch.setattr(hdc, "hdc_run", hdc_run)
+    monkeypatch.setattr(harmony, "forwarded_hdc_targets", probe)
+    monkeypatch.setattr(harmony, "HarmonyDriver", driver)
+
+    def scan():
+        return drivers.list_all_devices(include_offline=True)
+
+    assert scan() == []  # Initial confirmation.
+    assert scan() == []  # A failed HDC query must not clear the confirmation.
+    assert probe.call_count == 1
+    assert scan() == []  # The connected proxy missed one reply after the failed query.
+    assert scan() == []  # The disconnecting proxy stays filtered through its final scan.
+    driver.assert_not_called()
+
+    assert scan() == [DeviceInfo(proxy, "harmony", model="DevEco")]
+    driver.assert_called_once()
+    assert driver.call_args.args == (proxy,)
+
+
+def test_agent_harmony_recovers_a_reused_connected_port_after_two_misses(monkeypatch):
+    proxy = "127.0.0.1:56409"
+    targets = f"{proxy} TCP Connected"
+    new_device = DeviceInfo(proxy, "harmony", model="DevEco")
+    probe = Mock(side_effect=[{proxy}, set(), {proxy}, set(), set()])
+    driver = Mock(return_value=SimpleNamespace(device_info=lambda: new_device))
+    monkeypatch.setattr(drivers, "list_harmony_devices", harmony.list_harmony_devices)
+    monkeypatch.setattr(harmony, "hdc_available", lambda: True)
+    monkeypatch.setattr(harmony, "_HMDRIVER2_AVAILABLE", True)
+    monkeypatch.setattr(hdc, "hdc_run", lambda *_, **__: targets)
+    monkeypatch.setattr(harmony, "forwarded_hdc_targets", probe)
+    monkeypatch.setattr(harmony, "HarmonyDriver", driver)
+
+    assert drivers.list_all_devices() == []  # Confirm the proxy.
+    assert drivers.list_all_devices() == []  # Tolerate one missed reply.
+    assert drivers.list_all_devices() == []  # A fresh reply resets the miss count.
+    assert drivers.list_all_devices() == []  # The port now belongs to DevEco, with no observed disconnect.
+    driver.assert_not_called()
+    assert harmony.known_forwarded_hdc_targets() == {proxy}
+
+    assert drivers.list_all_devices() == [new_device]
+    driver.assert_called_once()
+    assert harmony.known_forwarded_hdc_targets() == set()
 
 
 def test_android_discovery_caches_only_current_online_transports(monkeypatch):
