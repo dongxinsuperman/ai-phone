@@ -45,11 +45,16 @@ def hardware_serial(value) -> str | None:
     return None
 
 
+def adb_transport_id(properties: dict[str, str]) -> int | None:
+    value = properties.get("transport_id", "")
+    if value.isascii() and value.isdecimal() and int(value) > 0:
+        return int(value)
+    return None
+
+
 def local_transport_id(serial: str, properties: dict[str, str]) -> int | None:
     if properties.get("usb") or is_local_emulator(serial) or is_network_adb(serial):
-        value = properties.get("transport_id", "")
-        if value.isascii() and value.isdecimal() and int(value) > 0:
-            return int(value)
+        return adb_transport_id(properties)
     return None
 
 

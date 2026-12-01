@@ -10,7 +10,6 @@ import io
 import json
 import math
 import re
-import time
 from urllib.parse import urlsplit
 
 from adbutils import AdbError
@@ -19,6 +18,7 @@ from websockets.exceptions import WebSocketException
 from websockets.sync.client import connect
 
 from . import android_observation_io as observation_io
+from .operation_deadline import OperationDeadline
 
 
 _FOCUS = re.compile(r"mCurrentFocus=.*?\s([A-Za-z][\w.]*)/[\w.$]+")
@@ -257,7 +257,7 @@ def observe(device, window_dump, deadline):
     focus = _FOCUS.search(window_dump or "")
     if not focus:
         return [], None
-    deadline = min(deadline, time.time() + _BUDGET_SECONDS)
+    deadline = OperationDeadline.local(deadline).cap(_BUDGET_SECONDS)
     pages = []
     has_service = False
     has_view = False

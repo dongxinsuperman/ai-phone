@@ -12,6 +12,7 @@ from ai_phone.ai_connect import ios_wda
 from .device_activity import device_activity
 from .ios_sim_observation import _remaining, _Wda, execute_wda
 from .mobile_sim_errors import MobileSimError
+from .operation_deadline import received_deadline
 
 
 class UsbWdaClient:
@@ -50,11 +51,14 @@ def run(message, client):
 
 
 async def execute(message):
-    serial, transport, deadline = (message.get(key) for key in ("serial", "transport", "deadline"))
-    if not ios_wda.is_udid(serial) or type(transport) is not int or not isinstance(deadline, (int, float)):
+    serial, transport = (message.get(key) for key in ("serial", "transport"))
+    deadline = received_deadline(message)
+    if not ios_wda.is_udid(serial) or type(transport) is not int or deadline is None:
         raise MobileSimError(400, "请求缺少 iOS USB 设备标识或截止时间")
     async with asyncio.timeout(min(2, _remaining(deadline))):
         device = (await ios_wda.usb_devices({serial})).get(serial)
     if device is None or device.devid != transport:
         raise MobileSimError(409, "本次领取绑定的 iOS USB 连接已变化，请重新领取")
-    return await asyncio.to_thread(run, message, UsbWdaClient(device, asyncio.get_running_loop()))
+    return await asyncio.to_thread(
+        run, {**message, "deadline": deadline}, UsbWdaClient(device, asyncio.get_running_loop()),
+    )

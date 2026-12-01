@@ -3,7 +3,9 @@ import argparse
 import asyncio
 import json
 import os
+import random
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -20,6 +22,41 @@ else:
         FIRMWARE_COMMANDS, FIRMWARE_REQUEST, FRAME_LENGTH, MAX_FIRMWARE_BYTES, PORT_ERROR, PORT_READY, PORT_REQUEST,
         PortStreams, arguments, firmware_file_index, frame, port_rule,
     )
+
+
+_OPEN_TIMEOUT = 6
+_RETRY_DELAYS = (0.25, 0.5, 1.0, 2.0)
+
+
+class _TunnelRetry:
+    """Share cooldown and one recovery attempt across the lease's local sockets."""
+
+    def __init__(self):
+        self.failures = 0
+        self.generation = 0
+        self.retry_at = 0.0
+        self.probing = False
+
+    def begin(self):
+        if self.probing or time.monotonic() < self.retry_at:
+            return None
+        self.probing = self.failures > 0
+        return self.generation
+
+    def failed(self, generation):
+        if generation != self.generation:
+            return  # Another socket already recorded this outage.
+        self.generation += 1
+        self.probing = False
+        delay = _RETRY_DELAYS[self.failures]
+        self.failures = min(self.failures + 1, len(_RETRY_DELAYS) - 1)
+        self.retry_at = time.monotonic() + delay * (1 - random.uniform(0, 0.1))
+
+    def ready(self, generation):
+        if generation == self.generation:
+            self.failures = 0
+            self.retry_at = 0.0
+            self.probing = False
 
 
 async def hdc_packet(reader):
@@ -152,15 +189,37 @@ async def attach(instance, lease, *, web_inspector=False):
     stopped = asyncio.Event()
     connections = set()
     forwarding = {}
+    retry = _TunnelRetry()
 
     async def bridge(reader, writer):
+        generation = None if stopped.is_set() else retry.begin()
+        if generation is None:
+            writer.close()
+            return
+        probing = retry.probing
+        ready = False
+        upgraded = False
         task = asyncio.current_task()
+        probe_timer = asyncio.get_running_loop().call_later(_OPEN_TIMEOUT, task.cancel) if probing else None
+
+        def upstream_ready():
+            nonlocal ready
+            if not ready:
+                ready = True
+                # HTTP upgrade alone also succeeds on the server's 1013 path.
+                retry.ready(generation)
+                if probe_timer is not None:
+                    probe_timer.cancel()
+
         connections.add(task)
         try:
             async with connect(target, extra_headers=headers, max_size=128 * 1024, compression=None,
-                               open_timeout=6, close_timeout=1) as ws:
+                               open_timeout=_OPEN_TIMEOUT, close_timeout=1) as ws:
+                upgraded = True
                 if protocol == "hdc-server":
-                    writer.write(await ws.recv())
+                    greeting = await ws.recv()
+                    upstream_ready()
+                    writer.write(greeting)
                     await writer.drain()
                     hello = await asyncio.wait_for(hdc_packet(reader), 5)
                     command = await asyncio.wait_for(hdc_packet(reader), 5)
@@ -182,30 +241,46 @@ async def attach(instance, lease, *, web_inspector=False):
 
                 async def download():
                     async for data in ws:
+                        if data:
+                            upstream_ready()
                         writer.write(data)
                         await writer.drain()
 
-                pumps = [asyncio.create_task(upload()), asyncio.create_task(download())]
+                pumps = [asyncio.create_task(download()), asyncio.create_task(upload())]
                 try:
                     done, _ = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)
-                    for pump in done:
-                        pump.result()
+                    for pump in pumps:
+                        if pump in done:
+                            pump.result()
                 finally:
                     for pump in pumps:
                         pump.cancel()
                     await asyncio.gather(*pumps, return_exceptions=True)
         except InvalidHandshake as exc:
-            print(f"AI Phone 拒绝连接：{exc}", file=sys.stderr, flush=True)
-            if getattr(exc, "status_code", None) in (401, 403, 410):
+            status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+            if status in (401, 403, 410):
+                print(f"AI Phone 拒绝连接：{exc}", file=sys.stderr, flush=True)
                 stopped.set()
+            else:
+                retry.failed(generation)
         except ConnectionClosed as exc:
-            if exc.code == 1008:
+            code = exc.rcvd.code if exc.rcvd is not None else None
+            if code == 1008:
                 stopped.set()
+            elif code == 1013 or (not ready and code is None):
+                retry.failed(generation)
             elif protocol == "webkit":
-                print(f"Web Inspector 连接中断：{exc.reason or exc.code}", file=sys.stderr, flush=True)
+                print(f"Web Inspector 连接中断：{exc}", file=sys.stderr, flush=True)
         except (EOFError, TimeoutError, OSError, ValueError) as exc:
-            print(f"AI Phone 连接中断：{exc}", file=sys.stderr, flush=True)
+            if not upgraded:
+                retry.failed(generation)
+            else:
+                print(f"AI Phone 连接中断：{exc}", file=sys.stderr, flush=True)
         finally:
+            if probe_timer is not None:
+                probe_timer.cancel()
+            if probing and not ready and not stopped.is_set():
+                retry.failed(generation)
             writer.close()
             connections.discard(task)
 

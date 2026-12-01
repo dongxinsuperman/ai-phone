@@ -340,7 +340,7 @@ async def test_observation_transport_failure_preserves_successful_tap_receipt(cl
     frame = await observe(client, lease, headers)
     send = agent.send_json
     if failure == "timeout":
-        monkeypatch.setattr(unified, "COMMAND_TIMEOUT", -1.9)
+        monkeypatch.setattr(unified, "COMMAND_TIMEOUT", .05)
 
     async def send_without_observation(message):
         if message["action"] != "observe":

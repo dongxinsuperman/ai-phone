@@ -12,6 +12,7 @@ import asyncio
 import copy
 import json
 import math
+import os
 import platform
 import socket
 import time
@@ -49,6 +50,47 @@ _VM_MESSAGES = {
 }
 _VM_STATUS_TYPES = {P.MSG_VM_STATUS, P.MSG_HARMONY_VM_STATUS, P.MSG_IOS_SIM_VM_STATUS}
 _VM_OUTBOX_LIMIT = 128
+
+
+@dataclass
+class _ConnectionTrace:
+    generation: int
+    started_at: float
+    trigger: str = "ws-connect"
+    received_at: float | None = None
+    sent_at: float | None = None
+    heartbeats: dict[tuple[str, str], float] = field(default_factory=dict)
+    error: BaseException | None = None
+    send_error: Exception | None = None
+
+    def log_exit(self, agent_id: str, ws: Any) -> None:
+        now = time.monotonic()
+        error = self.error if self.error is not None else self.send_error
+        closed = error if isinstance(error, ConnectionClosed) else None
+        protocol = getattr(ws, "protocol", None)
+        rcvd = closed.rcvd if closed is not None else getattr(protocol, "close_rcvd", None)
+        sent = closed.sent if closed is not None else getattr(protocol, "close_sent", None)
+        cause = (error.__cause__ or error) if error is not None else None
+        error_code = (getattr(cause, "errno", None) or getattr(cause, "winerror", None)
+                      or getattr(getattr(cause, "response", None), "status_code", None))
+        if error_code is None and closed is not None and rcvd is None:
+            error_code = 1006  # No peer close frame was received.
+
+        def age(at):
+            return None if at is None else round(now - at, 3)
+
+        fields = {
+            "agent_id": agent_id, "connection_generation": self.generation, "pid": os.getpid(),
+            "exit_trigger": self.trigger, "lifetime_sec": age(self.started_at),
+            "close_rcvd": None if rcvd is None else {"code": rcvd.code, "reason": rcvd.reason},
+            "close_sent": None if sent is None else {"code": sent.code, "reason": sent.reason},
+            "error_type": type(cause).__name__ if cause is not None else None,
+            "error_code": error_code,
+            "last_received_age_sec": age(self.received_at), "last_sent_age_sec": age(self.sent_at),
+            **{f"last_json_{kind}_{direction}_age_sec": age(self.heartbeats.get((kind, direction)))
+               for kind in (P.MSG_PING, P.MSG_PONG) for direction in ("received", "sent")},
+        }
+        logger.bind(**fields).info("Agent 控制连接结束 | {}", json.dumps(fields, ensure_ascii=False))
 
 
 @dataclass
@@ -90,6 +132,8 @@ class AgentWSClient:
     _stop: Optional[asyncio.Event] = None
     _connected: Optional[asyncio.Event] = None
     _send_failed: Optional[asyncio.Event] = field(default=None, init=False, repr=False)
+    _connection_generation: int = field(default=0, init=False, repr=False)
+    _connection_trace: _ConnectionTrace | None = field(default=None, init=False, repr=False)
     _hello_sent: bool = field(default=False, init=False)
     _last_serials: set = field(default_factory=set)
     _last_devices: List[Dict[str, Any]] = field(default_factory=list, init=False)
@@ -182,6 +226,7 @@ class AgentWSClient:
 
     async def _send_frame(self, payload: Dict[str, Any]) -> bool:
         ws = self._ws
+        trace = self._connection_trace
         if ws is None:
             return False
         if payload.get("type") != P.MSG_HELLO and not self._hello_sent:
@@ -192,11 +237,14 @@ class AgentWSClient:
             return False
         try:
             await ws.send(json.dumps(payload, ensure_ascii=False))
+            if trace is not None:
+                trace.sent_at = time.monotonic()
+                if (kind := payload.get("type")) in (P.MSG_PING, P.MSG_PONG):
+                    trace.heartbeats[kind, "sent"] = trace.sent_at
             return True
-        except ConnectionClosed:
-            return False
         except Exception as exc:  # noqa: BLE001
-            logger.warning("WS send 异常：{}", exc)
+            if trace is not None and trace.send_error is None:
+                trace.send_error = exc
             # A lost lifecycle result must cause reconciliation, not leave a
             # nominally connected Agent with Server stuck at starting/stopping.
             if self._ws is ws:
@@ -204,10 +252,12 @@ class AgentWSClient:
                 self._send_failed.set()
                 self._hello_sent = False
                 self._connected.clear()
-            try:
-                await asyncio.wait_for(ws.close(), timeout=1.0)
-            except Exception:  # noqa: BLE001
-                pass
+            if not isinstance(exc, ConnectionClosed):
+                try:
+                    async with asyncio.timeout(1.0):
+                        await ws.close()
+                except Exception:  # noqa: BLE001
+                    pass
             return False
 
     async def stop(self) -> None:
@@ -226,10 +276,14 @@ class AgentWSClient:
         attempt = 0
         url = _build_url(self.ws_url, self.token)
         while not self._stop.is_set():
+            self._connection_generation += 1
+            trace = self._connection_trace = _ConnectionTrace(self._connection_generation, time.monotonic())
             try:
                 logger.info("连接 Server WS {}", _mask_token(url))
                 async with ws_connect(url, ping_interval=None, max_size=None) as ws:
                     self._ws = ws
+                    trace.started_at = time.monotonic()
+                    trace.trigger = "ws-pre-hello"
                     self._send_failed.clear()
                     self._hello_sent = False
                     self._connected.clear()
@@ -241,15 +295,23 @@ class AgentWSClient:
                         self._call_connect_handler(handler, "pre-hello")
                         for handler in list(self.pre_hello_handlers)
                     ))
+                    trace.trigger = "ws-hello"
                     await self._on_connected()
+                    trace.trigger = "ws-connect-hooks"
                     for handler in list(self.connect_handlers):
                         await self._call_connect_handler(handler, "connect")
                         if self._send_failed.is_set():
                             raise ConnectionError("WS failed while reporting recovered devices")
+                    trace.trigger = "ws-session"
                     await self._session_loop()
+            except asyncio.CancelledError as exc:
+                trace.error = trace.error or trace.send_error or exc
+                raise
             except Exception as exc:  # noqa: BLE001
-                logger.warning("WS 会话结束/失败：{}", exc)
+                trace.error = trace.error or trace.send_error or exc
             finally:
+                trace.log_exit(self.agent_id, self._ws)
+                self._connection_trace = None
                 self._ws = None
                 self._hello_sent = False
                 self._connected.clear()
@@ -368,29 +430,39 @@ class AgentWSClient:
         ping_task = asyncio.create_task(self._ping_loop(), name="ws-ping")
         scan_task = asyncio.create_task(self._rescan_loop(), name="ws-rescan")
         send_failure_task = asyncio.create_task(self._send_failed.wait(), name="ws-send-failure")
-        done, pending = await asyncio.wait(
-            {recv_task, ping_task, scan_task, send_failure_task}, return_when=asyncio.FIRST_COMPLETED
-        )
-        for t in pending:
-            t.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for t in done:
-            if t.cancelled():
-                continue
-            exc = t.exception()
-            if exc and not isinstance(exc, (ConnectionClosed, asyncio.CancelledError)):
-                logger.warning("task {} 异常：{}", t.get_name(), exc)
+        tasks = (send_failure_task, recv_task, ping_task, scan_task)
+        trace = self._connection_trace
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            trigger = next(task for task in tasks if task in done)
+            if trace is not None:
+                trace.trigger = trigger.get_name()
+                if trigger is send_failure_task:
+                    trace.error = trace.send_error
+                elif not trigger.cancelled():
+                    trace.error = trigger.exception()
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _recv_loop(self) -> None:
         ws = self._ws
         assert ws is not None
-        async for raw in ws:
+        trace = self._connection_trace
+        while True:
+            raw = await ws.recv()  # Iterating the socket suppresses normal close frames.
+            if trace is not None:
+                trace.received_at = time.monotonic()
             try:
                 msg = json.loads(raw)
             except Exception:  # noqa: BLE001
                 logger.warning("收到非 JSON 消息，丢弃")
                 continue
             t = msg.get("type")
+            if trace is not None and t in (P.MSG_PING, P.MSG_PONG):
+                trace.heartbeats[t, "received"] = trace.received_at
             if t == P.MSG_PING:
                 await self.send({"type": P.MSG_PONG, "ts": msg.get("ts")})
                 continue

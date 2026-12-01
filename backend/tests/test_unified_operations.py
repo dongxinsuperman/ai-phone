@@ -1,18 +1,144 @@
 """Exercise the HTTP and Agent operation contracts without native ADB direct access."""
+import asyncio
 import io
+import time
 from types import SimpleNamespace
 
 import pytest
 from adbutils import AdbDeviceInfo
+from fastapi import HTTPException
 from PIL import Image
 
-from ai_phone.agent import unified_operations
-from ai_phone.ai_connect import api
+from ai_phone.agent import (
+    harmony_sim_observation, ios_sim_observation, ios_usb_observation, mobile_sim_operations,
+    operation_deadline, unified_operations,
+)
+from ai_phone.ai_connect import api, unified
 from ai_phone.ai_connect.agent_channel import NativeAgentChannel
 from ai_phone.server.hub import Hub
 from ai_phone.server.models import Device
 from ai_phone.server.ws.agent_ws import _dispatch
 from ai_phone.shared import protocol as P
+
+
+@pytest.mark.parametrize("queue_time", [2, 6])
+async def test_android_timeout_starts_on_receipt_and_ignores_wall_clock(monkeypatch, queue_time):
+    clock = SimpleNamespace(mono=50.0, wall=100_000.0)
+    monkeypatch.setattr(operation_deadline, "time", SimpleNamespace(
+        monotonic=lambda: clock.mono, time=lambda: clock.wall,
+    ))
+    monkeypatch.setattr(unified_operations, "device_transport", lambda _serial: 7)
+    timeouts = []
+
+    def shell2(command, *, timeout, v2):
+        assert command == ["input", "keyevent", "KEYCODE_HOME"] and v2
+        timeouts.append(timeout)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(unified_operations.adb, "device", lambda **_: SimpleNamespace(shell2=shell2))
+    reply = asyncio.get_running_loop().create_future()
+
+    async def send(message):
+        reply.set_result(message)
+
+    await unified_operations.handle(SimpleNamespace(send=send), {
+        "serial": "phone", "request_id": "test", "action": "home", "transport": 7,
+        "deadline": 200.0, "timeout_sec": 5.0,
+    })
+    clock.mono += queue_time
+    clock.wall -= 200_000
+    result = await asyncio.wait_for(reply, 2)
+    if queue_time < 5:
+        assert result["ok"] is True and timeouts == [3.0]
+    else:
+        assert result["ok"] is False and result["status"] == 409 and not timeouts
+
+
+def test_unified_timeout_clamps_new_values_and_accepts_legacy_wall_deadlines(monkeypatch):
+    clock = SimpleNamespace(mono=10.0, wall=1000.0)
+    monkeypatch.setattr(operation_deadline, "time", SimpleNamespace(
+        monotonic=lambda: clock.mono, time=lambda: clock.wall,
+    ))
+    for invalid in (None, 0, -1, True, "5", float("nan"), float("inf")):
+        legacy = operation_deadline.received_deadline({"timeout_sec": invalid, "deadline": 1005.0})
+        assert legacy.remaining() == 5
+    assert operation_deadline.received_deadline({"timeout_sec": 3600}).remaining() == 20
+    assert operation_deadline.received_deadline({"timeout_sec": .0000001}).remaining() == pytest.approx(.001)
+    monkeypatch.setattr(unified_operations, "device_transport", lambda _serial: 7)
+    assert unified_operations.execute({"serial": "phone", "action": "bind", "deadline": 1005})["transport"] == 7
+    with pytest.raises(unified_operations.OperationError, match="过期"):
+        unified_operations.execute({"serial": "phone", "action": "bind", "deadline": 999})
+
+
+@pytest.mark.parametrize("channel", ["ios_sim", "ios_usb", "harmony"])
+async def test_mobile_transports_share_the_receive_time_budget(monkeypatch, channel):
+    clock = SimpleNamespace(mono=50.0, wall=100_000.0)
+    monkeypatch.setattr(operation_deadline, "time", SimpleNamespace(
+        monotonic=lambda: clock.mono, time=lambda: clock.wall,
+    ))
+    reply = asyncio.get_running_loop().create_future()
+    serial = "a" * 40
+    message = {
+        "type": P.MSG_MOBILE_SIMULATOR_OPERATION, "serial": serial, "request_id": "test", "action": "observe",
+        "platform": "harmony" if channel == "harmony" else "ios", "binding": "test",
+        "deadline": 200.0, "timeout_sec": 5.0,
+    }
+
+    async def send(result):
+        reply.set_result(result)
+
+    def device_operation(message):
+        adapter = harmony_sim_observation if channel == "harmony" else ios_sim_observation
+        return {"remaining": adapter._remaining(message["deadline"])}
+
+    if channel == "ios_usb":
+        message.update(type=P.MSG_IOS_USB_OPERATION, transport=7)
+
+        async def usb_devices(serials):
+            assert serials == {serial}
+            return {serial: SimpleNamespace(devid=7)}
+
+        monkeypatch.setattr(ios_usb_observation.ios_wda, "usb_devices", usb_devices)
+        monkeypatch.setattr(ios_usb_observation, "run", lambda message, _client: device_operation(message))
+    else:
+        monkeypatch.setattr(mobile_sim_operations, "_adapter", lambda _platform: SimpleNamespace(
+            execute=device_operation,
+        ))
+    await mobile_sim_operations.handle(SimpleNamespace(send=send), message)
+    clock.mono += 2
+    clock.wall += 200_000
+    result = await asyncio.wait_for(reply, 2)
+    assert result["ok"] and result["remaining"] == 3.0
+
+
+@pytest.mark.parametrize("expires_in_queue", [False, True])
+async def test_server_subtracts_send_queue_time_from_operation_budget(monkeypatch, expires_in_queue):
+    hub = Hub()
+    frames = []
+
+    async def send_json(payload):
+        frames.append(payload)
+        unified.resolve(hub, "agent", {**payload, "ok": True})
+
+    conn = await hub.register_agent("agent", "host", "Darwin", SimpleNamespace(send_json=send_json))
+    hub.set_agent_capabilities("agent", [P.CAP_UNIFIED_OPERATIONS])
+    await hub.set_devices("agent", {"phone"})
+    if expires_in_queue:
+        monkeypatch.setattr(unified, "COMMAND_TIMEOUT", .01)
+    before = time.time()
+    async with conn._send_gate:
+        operation = asyncio.create_task(unified.request(hub, "agent", "phone", "bind"))
+        await asyncio.sleep(.025)
+        assert not frames
+    if expires_in_queue:
+        with pytest.raises(HTTPException) as error:
+            await operation
+        assert error.value.status_code == 504 and not frames
+    else:
+        assert (await operation)["ok"]
+        frame, = frames
+        assert frame["deadline"] >= before + unified.COMMAND_TIMEOUT
+        assert 0 < frame["timeout_sec"] < unified.COMMAND_TIMEOUT - .01
 
 
 def test_android_emulator_uses_its_current_local_transport(monkeypatch):

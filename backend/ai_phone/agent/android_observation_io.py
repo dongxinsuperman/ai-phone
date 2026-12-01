@@ -13,6 +13,8 @@ import struct
 import time
 from xml.etree import ElementTree as ET
 
+from .operation_deadline import OperationDeadline, seconds_left
+
 
 MAX_TREE = 8 * 1024 * 1024
 _TREE_ERRORS = {
@@ -49,7 +51,7 @@ class UiError(RuntimeError):
 
 
 def remaining(deadline):
-    seconds = deadline - time.time()
+    seconds = seconds_left(deadline)
     if seconds <= 0:
         raise TimeoutError("设备操作超时")
     return seconds
@@ -175,7 +177,7 @@ def _helper(device, request, deadline):
         paths += " " + xml_path
     payload = (json.dumps(request, ensure_ascii=True) + "\n").encode()
     # The Android watchdog and shell EXIT trap also run if the host disconnects.
-    operation_deadline = deadline - .25
+    operation_deadline = OperationDeadline.local(deadline).reserve(.25)
     seconds = max(1, math.ceil(remaining(operation_deadline)))
     command = (f"umask 077; trap 'rm -f {paths}' EXIT; trap 'exit 1' HUP TERM INT; "
                f"CLASSPATH={path}:/system/framework/uiautomator.jar "
@@ -229,10 +231,11 @@ def _existing_http(device, path, deadline, body=None):
 
 
 def _existing(device, deadline):
+    deadline = OperationDeadline.local(deadline)
     try:
-        if _existing_http(device, "/ping", min(deadline, time.time() + .45)) != b"pong":
+        if _existing_http(device, "/ping", deadline.cap(.45)) != b"pong":
             return False
-        return read_exec(device, U2_OWNER, min(deadline, time.time() + .9), 1024).strip() == b"owned"
+        return read_exec(device, U2_OWNER, deadline.cap(.9), 1024).strip() == b"owned"
     except Exception:
         return False
 
@@ -258,7 +261,7 @@ def _xml(raw):
 
 def _stock_tree(device, deadline):
     path = "/data/local/tmp/aiphone-observe-" + secrets.token_hex(12) + ".xml"
-    budget = deadline - .2
+    budget = OperationDeadline.local(deadline).reserve(.2)
     seconds = max(1, int(remaining(budget)))
     command = (f"umask 077; trap 'rm -f {path}' EXIT; trap 'exit 1' HUP TERM INT; "
                f'msg=$(timeout -s KILL {seconds} uiautomator dump {path} 2>&1); code=$?; '
@@ -277,16 +280,17 @@ def _stock_tree(device, deadline):
 
 
 def hierarchy(device, display, deadline):
+    deadline = OperationDeadline.local(deadline)
     if _existing(device, deadline):
         try:
-            return _xml(_rpc(device, "dumpWindowHierarchy", [False, 100, True], min(deadline, time.time() + 2)))
+            return _xml(_rpc(device, "dumpWindowHierarchy", [False, 100, True], deadline.cap(2)))
         except Exception:
             # Only a read was attempted; the phone's own one-shot reader can still provide the tree.
             pass
     try:
-        return _xml(_helper(device, {"action": "tree", **display}, min(deadline, time.time() + 2.3)))
+        return _xml(_helper(device, {"action": "tree", **display}, deadline.cap(2.3)))
     except Exception as first:
-        if deadline - time.time() < 1.3:
+        if deadline.remaining() < 1.3:
             raise
         try:
             return _stock_tree(device, deadline)

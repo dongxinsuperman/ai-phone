@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 
 from loguru import logger
 
@@ -10,6 +9,7 @@ from ai_phone.shared import protocol as P
 
 from .device_activity import device_activity
 from .mobile_sim_errors import MobileSimError
+from .operation_deadline import received_deadline
 
 
 def _adapter(platform):
@@ -26,10 +26,10 @@ def _adapter(platform):
 
 def execute(message: dict) -> dict:
     serial = message.get("serial")
-    deadline = message.get("deadline")
-    if not isinstance(serial, str) or not serial or not isinstance(deadline, (int, float)):
+    deadline = received_deadline(message)
+    if not isinstance(serial, str) or not serial or deadline is None:
         raise MobileSimError(400, "请求缺少设备标识或截止时间")
-    if deadline <= time.time():
+    if deadline.remaining() <= 0:
         raise MobileSimError(409, "请求已过期")
     adapter = _adapter(message.get("platform"))
     with device_activity.hold(serial) as acquired:
@@ -39,7 +39,7 @@ def execute(message: dict) -> dict:
             return adapter.bind(serial, deadline)
         if not message.get("binding"):
             raise MobileSimError(409, "本次设备连接已失效，请重新领取")
-        return adapter.execute(message)
+        return adapter.execute({**message, "deadline": deadline})
 
 
 _pending: set[asyncio.Task] = set()
@@ -75,6 +75,6 @@ async def _reply(client, message: dict) -> None:
 
 
 async def handle(client, message: dict) -> None:
-    task = asyncio.create_task(_reply(client, message))
+    task = asyncio.create_task(_reply(client, {**message, "deadline": received_deadline(message)}))
     _pending.add(task)
     task.add_done_callback(_pending.discard)

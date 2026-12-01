@@ -227,7 +227,7 @@ def test_tree_failure_uses_stock_tree_within_the_observation_deadline(monkeypatc
     xml = "<hierarchy><node /></hierarchy>"
     fallback = Mock(return_value=xml)
     monkeypatch.setattr(device_io, "_stock_tree", fallback)
-    deadline = time.time() + 5
+    deadline = device_io.OperationDeadline.after(5)
     assert device_io.hierarchy("bound", {}, deadline) == xml
     fallback.assert_called_once_with("bound", deadline)
 

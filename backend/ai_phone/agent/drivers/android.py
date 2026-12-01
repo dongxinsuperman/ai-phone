@@ -20,14 +20,17 @@ import re
 import shlex
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from pathlib import Path
+from threading import Lock
 from typing import List, Optional, Tuple
 
 from PIL import Image
 from adbutils import AdbDevice, adb
 from loguru import logger
 
-from ai_phone.ai_connect.android import is_forwarded_adb, is_local_emulator
+from ai_phone.ai_connect.android import adb_transport_id, is_forwarded_adb, is_local_emulator
 from ai_phone.config import get_settings
 
 from .base import AlbumSaveResult, BaseDriver, DeviceInfo
@@ -768,17 +771,24 @@ class AndroidDriver(BaseDriver):
     # 基础信息
     # ------------------------------------------------------------------
     def device_info(self) -> DeviceInfo:
+        return self._read_device_info()[0]
+
+    def _read_device_info(self) -> tuple[DeviceInfo, bool]:
+        complete = True
+
         def _prop(name: str) -> str:
+            nonlocal complete
             try:
                 return (self._device.getprop(name) or "").strip()
             except Exception:
+                complete = False
                 return ""
 
         width, height = self.window_size()
         # An emulator's synthetic serial can repeat across instances. Its own
         # registered serial already identifies it without a wireless alias.
         virtual = re.fullmatch(r"emulator-[0-9]+", self.serial) or _prop("ro.kernel.qemu") == "1"
-        return DeviceInfo(
+        info = DeviceInfo(
             serial=self.serial,
             platform=self.platform,
             brand=_prop("ro.product.brand"),
@@ -789,11 +799,17 @@ class AndroidDriver(BaseDriver):
             status="online",
             extra={} if virtual else {"adb_hardware_serial": _prop("ro.serialno")},
         )
+        return info, complete
 
 
 # ----------------------------------------------------------------------
 # 设备发现
 # ----------------------------------------------------------------------
+_DISCOVERY_LOCK = Lock()
+_DISCOVERY_INFO: dict[tuple[str, int], DeviceInfo] = {}
+_DISCOVERY_WORKERS = 4
+
+
 def list_android_devices(
     include_offline: bool = False, *, ignore_network_adb: bool = False, exclude_forwarded_adb: bool = False,
 ) -> List[DeviceInfo]:
@@ -802,44 +818,71 @@ def list_android_devices(
     Agent 启动时以及定时轮询都会调这里；未授权 / 离线的设备只回标题信息，不尝试
     构造真正的 driver，免得阻塞整个扫描。
     """
-    infos: List[DeviceInfo] = []
-    try:
-        devices = adb.list(extended=True) if ignore_network_adb or exclude_forwarded_adb else adb.list()
-        for d in devices:
+    with _DISCOVERY_LOCK:
+        try:
+            devices = adb.list(extended=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("扫描 Android 设备失败: {}", exc)
+            _DISCOVERY_INFO.clear()
+            return []
+
+        setup_power = bool(get_settings().android_setup_stay_awake)
+        infos: list[DeviceInfo | None] = [None] * len(devices)
+        live_keys = set()
+        cold = []
+        for index, d in enumerate(devices):
             if exclude_forwarded_adb and is_forwarded_adb(d.serial, d.tags):
                 continue
             if ignore_network_adb and not (d.tags.get("usb") or is_local_emulator(d.serial)):
                 continue
             if d.state != "device":
                 if include_offline:
-                    infos.append(
-                        DeviceInfo(
-                            serial=d.serial,
-                            platform="android",
-                            status=d.state or "offline",
-                        )
+                    infos[index] = DeviceInfo(
+                        serial=d.serial, platform="android", status=d.state or "offline",
                     )
                 continue
+            transport = adb_transport_id(d.tags)
+            cached = None
+            if transport is not None:
+                key = (d.serial, transport)
+                live_keys.add(key)
+                cached = _DISCOVERY_INFO.get(key)
+            if cached is not None and (not setup_power or d.serial in _STAY_AWAKE_DONE):
+                infos[index] = deepcopy(cached)  # VM managers may decorate their snapshot in place.
+            else:
+                cold.append((index, d.serial, transport, cached))
+
+        for key in _DISCOVERY_INFO.keys() - live_keys:
+            del _DISCOVERY_INFO[key]
+
+        def read_info(job):
+            _, serial, transport, cached = job
             try:
-                # 扫描路径也会打一次息屏设置——靠 _STAY_AWAKE_DONE 做 serial 粒度
-                # 幂等，只有插上第一次才真跑 shell，后续 rescan 命中缓存直接跳过
-                driver = AndroidDriver(
-                    adb.device(serial=d.serial),
-                    setup_power=bool(get_settings().android_setup_stay_awake),
-                )
-                infos.append(driver.device_info())
+                # Target the listed transport so a reconnected serial cannot fill the old cache entry.
+                device = (AdbDevice(adb, serial=serial, transport_id=transport)
+                          if transport is not None else adb.device(serial=serial))
+                driver = AndroidDriver(device, setup_power=setup_power)
+                return (cached, True) if cached is not None else driver._read_device_info()
             except Exception as exc:  # noqa: BLE001
-                logger.warning("读取设备 {} 信息失败: {}", d.serial, exc)
-                infos.append(
-                    DeviceInfo(
-                        serial=d.serial,
-                        platform="android",
-                        status="unauthorized" if "unauthorized" in str(exc).lower() else "offline",
-                    )
-                )
-    except Exception as exc:  # noqa: BLE001
-        logger.error("扫描 Android 设备失败: {}", exc)
-    return infos
+                logger.warning("读取设备 {} 信息失败: {}", serial, exc)
+                return DeviceInfo(
+                    serial=serial, platform="android",
+                    status="unauthorized" if "unauthorized" in str(exc).lower() else "offline",
+                ), False
+
+        if len(cold) > 1:
+            with ThreadPoolExecutor(max_workers=_DISCOVERY_WORKERS, thread_name_prefix="android-discovery") as pool:
+                snapshots = list(pool.map(read_info, cold))
+        else:
+            snapshots = list(map(read_info, cold))
+        for (index, serial, transport, _), (info, complete) in zip(cold, snapshots):
+            if transport is not None:
+                if complete and info.status == "online":
+                    _DISCOVERY_INFO[(serial, transport)] = deepcopy(info)
+                else:
+                    _DISCOVERY_INFO.pop((serial, transport), None)
+            infos[index] = info
+        return [info for info in infos if info is not None]
 
 
 def open_android_driver(

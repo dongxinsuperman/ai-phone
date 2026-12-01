@@ -146,20 +146,29 @@ async def request(hub: Hub, agent_id: str, serial: str, action: str, *,
         if binding is not None:
             params["binding"] = binding
     ident = secrets.token_hex(16)
-    future = asyncio.get_running_loop().create_future()
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
     _pending[ident] = Pending(hub, agent_id, serial, future, platform, binding, action)
     timeout = MOBILE_OBSERVE_TIMEOUT if platform != "android" and action == "observe" else COMMAND_TIMEOUT
+    expires_at = loop.time() + timeout
+    legacy_deadline = time.time() + timeout
+
+    def payload():
+        # The shared Agent send lock may be busy. Stamp the budget only when the frame can be sent.
+        remaining = min(timeout, expires_at - loop.time())
+        if remaining <= 0:
+            raise TimeoutError
+        return {
+            "type": message, "request_id": ident, "serial": serial, "action": action,
+            **params, "deadline": legacy_deadline, "timeout_sec": remaining,
+        }
+
     try:
         async with asyncio.timeout(timeout + 2):
-            sent = await hub.send_to_agent(agent_id, {
-                "type": message,
-                "request_id": ident,
-                "serial": serial,
-                "action": action,
-                "deadline": time.time() + timeout,
-                **params,
-            })
+            sent = await hub.send_to_agent(agent_id, payload)
             if not sent:
+                if loop.time() >= expires_at:
+                    raise TimeoutError
                 raise HTTPException(503, _transport_error(action))
             result = await future
     except TimeoutError as exc:

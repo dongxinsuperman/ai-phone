@@ -11,7 +11,6 @@ import re
 import secrets
 import shlex
 import tempfile
-import time
 from dataclasses import dataclass
 
 from PIL import Image
@@ -22,6 +21,7 @@ from .drivers.hdc import HdcError, hdc_file_recv, hdc_shell
 from .harmony_sim_tree import native_page, rect
 from .harmony_vm.registry import managed_vm_owner, resolve_harmony_serial
 from .mobile_sim_errors import MobileSimError
+from .operation_deadline import OperationDeadline, seconds_left
 
 
 ACTION_TYPES = ("observe", "screenshot", "tap", "scroll", "back", "home", "open_app")
@@ -46,7 +46,7 @@ _POWERED_DISPLAY = re.compile(
 
 
 def _remaining(deadline):
-    left = deadline - time.time()
+    left = seconds_left(deadline)
     if left <= 0:
         raise MobileSimError(504, "鸿蒙设备操作超时")
     return left
@@ -125,7 +125,7 @@ def _guest(serial, deadline):
     return guest
 
 
-def bind(serial: str, deadline: float) -> dict:
+def bind(serial: str, deadline: OperationDeadline | float) -> dict:
     guest = _guest(serial, deadline)
     return {"binding": guest.binding, "action_types": list(ACTION_TYPES)}
 
@@ -192,7 +192,7 @@ def _capture(guest, deadline, *, tree):
             return parsed, image
     finally:
         try:
-            guest.shell("rm -f " + " ".join(paths), time.time() + 0.8)
+            guest.shell("rm -f " + " ".join(paths), OperationDeadline.after(.8))
         except MobileSimError:
             pass
 

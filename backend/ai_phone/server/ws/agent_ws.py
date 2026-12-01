@@ -15,7 +15,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from datetime import datetime, timezone
+from itertools import count
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect, status
@@ -179,9 +182,10 @@ def _message_attempt(msg: Dict[str, Any]) -> int:
 
 _AGENT_HELLO_TIMEOUT_SEC = 30.0
 _AGENT_PRE_HELLO_MESSAGE_LIMIT = 64
+_AGENT_CONNECTION_GENERATIONS = count(1)
 
 
-async def _receive_agent_hello(ws: WebSocket) -> dict | None:
+async def _receive_agent_hello(ws: WebSocket, receive_json: Callable[[], Awaitable[Any]] | None = None) -> dict | None:
     """Legacy Agents can publish status while their initial scan is pending.
 
     Discard that traffic until identity is established; never dispatch or replay
@@ -189,6 +193,8 @@ async def _receive_agent_hello(ws: WebSocket) -> dict | None:
     wait for the first frame: platform discovery can delay hello. Bound time
     and message count only once a legacy prelude begins.
     """
+    read = receive_json or ws.receive_json
+
     async def receive(message: Any) -> dict | None:
         for skipped in range(_AGENT_PRE_HELLO_MESSAGE_LIMIT + 1):
             if not isinstance(message, dict):
@@ -201,16 +207,14 @@ async def _receive_agent_hello(ws: WebSocket) -> dict | None:
             if skipped == _AGENT_PRE_HELLO_MESSAGE_LIMIT:
                 await ws.close(code=1002, reason="too many messages before hello")
                 return None
-            message = await ws.receive_json()
+            message = await read()
         return None
 
     try:
-        first = await ws.receive_json()
+        first = await read()
         return await asyncio.wait_for(receive(first), timeout=_AGENT_HELLO_TIMEOUT_SEC)
     except asyncio.TimeoutError:
         await ws.close(code=1002, reason="hello timeout")
-    except WebSocketDisconnect:
-        logger.debug("Agent 连接未发送 hello 就断了")
     except ValueError:
         await ws.close(code=1002, reason="invalid hello JSON")
     return None
@@ -227,10 +231,34 @@ async def agent_ws(
         return
 
     await ws.accept()
+    generation = next(_AGENT_CONNECTION_GENERATIONS)
+    accepted_at = time.monotonic()
+    last_received_at = None
     hub = get_hub(ws)
     lock_store = get_lock_store(ws)
 
-    first = await _receive_agent_hello(ws)
+    async def receive_json():
+        nonlocal last_received_at
+        message = await ws.receive_json()
+        last_received_at = time.monotonic()
+        return message
+
+    def log_disconnect(exc, agent_id=None, last_sent_at=None):
+        now = time.monotonic()
+        fields = {
+            "agent_id": agent_id, "connection_generation": generation,
+            "close_code": exc.code, "close_reason": getattr(exc, "reason", None),
+            "lifetime_sec": round(now - accepted_at, 3),
+            "last_received_age_sec": None if last_received_at is None else round(now - last_received_at, 3),
+            "last_sent_age_sec": None if last_sent_at is None else round(now - last_sent_at, 3),
+        }
+        logger.bind(**fields).info("Agent 断开 | {}", json.dumps(fields, ensure_ascii=False))
+
+    try:
+        first = await _receive_agent_hello(ws, receive_json)
+    except WebSocketDisconnect as exc:
+        log_disconnect(exc)
+        return
     if first is None:
         return
 
@@ -291,7 +319,7 @@ async def agent_ws(
 
     try:
         while True:
-            msg = await ws.receive_json()
+            msg = await receive_json()
             if not hub.is_current_agent_socket(agent_id, ws):
                 break
             try:
@@ -306,8 +334,8 @@ async def agent_ws(
                 logger.exception(
                     "Agent 消息处理失败 type={} id={}（保持连接）：{}", mt, agent_id, exc
                 )
-    except WebSocketDisconnect:
-        logger.info("Agent 断开 | id={}", agent_id)
+    except WebSocketDisconnect as exc:
+        log_disconnect(exc, agent_id, conn.last_sent_at)
     except Exception as exc:  # noqa: BLE001
         logger.exception("Agent WS 异常 | id={} err={}", agent_id, exc)
     finally:

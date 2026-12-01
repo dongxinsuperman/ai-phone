@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, Optional, Set
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Set
 
 from fastapi import WebSocket
 from loguru import logger
@@ -24,6 +24,8 @@ from loguru import logger
 if TYPE_CHECKING:
     from ai_phone.ai_connect.agent_channel import NativeAgentChannel
     from .lockstore import DeviceLockStore
+
+AgentPayload = Dict[str, Any] | Callable[[], Dict[str, Any]]
 
 
 @dataclass
@@ -39,14 +41,16 @@ class AgentConn:
     capabilities: Set[str] = field(default_factory=set)
     host_id: str = ""
     native_channel: NativeAgentChannel | None = None
+    last_sent_at: float | None = field(default=None, init=False)
     _send_gate: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _disconnected: bool = field(default=False, init=False, repr=False)
 
-    async def send_json(self, payload: Dict[str, Any]) -> None:
+    async def send_json(self, payload: AgentPayload) -> None:
         async with self._send_gate:
             if self._disconnected:
                 raise RuntimeError("Agent 连接已断开")
-            await self.ws.send_json(payload)
+            await self.ws.send_json(payload() if callable(payload) else payload)
+            self.last_sent_at = time.monotonic()
 
     def disconnect(self) -> None:
         self._disconnected = True
@@ -316,7 +320,7 @@ class Hub:
     # ------------------------------------------------------------------
     # 消息发送
     # ------------------------------------------------------------------
-    async def send_to_agent(self, agent_id: str, payload: Dict[str, Any]) -> bool:
+    async def send_to_agent(self, agent_id: str, payload: AgentPayload) -> bool:
         conn = self._agents.get(agent_id)
         if conn is None:
             return False

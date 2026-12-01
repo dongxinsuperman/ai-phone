@@ -17,6 +17,7 @@ from ai_phone.shared import protocol as P
 
 from . import android_observation_io as observation_io
 from .device_activity import device_activity
+from .operation_deadline import OperationDeadline, received_deadline, seconds_left
 
 
 class OperationError(RuntimeError):
@@ -34,8 +35,8 @@ def device_transport(serial: str) -> int:
     raise OperationError(409, "本地 Android ADB 连接当前不可用")
 
 
-def time_left(deadline: float) -> float:
-    remaining = deadline - time.time()
+def time_left(deadline: OperationDeadline | float) -> float:
+    remaining = seconds_left(deadline)
     if remaining <= 0:
         raise OperationError(409, "请求已过期，动作未执行")
     return remaining
@@ -105,9 +106,9 @@ def _tree_readiness(xml, expected_text):
 def _ready_metadata(device, display, deadline, expected_text):
     from . import android_webview
 
-    cutoff = deadline - 1.5  # Reserve time for the single screenshot and publishing it.
-    while time.time() < cutoff:
-        probe_deadline = min(cutoff, time.time() + 1)
+    cutoff = deadline.reserve(1.5)  # Reserve time for the single screenshot and publishing it.
+    while cutoff.remaining() > 0:
+        probe_deadline = cutoff.cap(1)
         try:
             window = observation_io.read_exec(device, observation_io.READINESS_WINDOW, probe_deadline, 65536)
             window = window.decode(errors="replace")
@@ -115,8 +116,8 @@ def _ready_metadata(device, display, deadline, expected_text):
             window = ""
         focus = _focus(window)
         if focus and not ("mDisplayFrozen=true" in window or "mAppTransitionState=APP_STATE_RUNNING" in window):
-            if not android_webview.loading(device, window, min(cutoff, time.time() + .55)):
-                data = _observation_metadata(device, display, min(cutoff, time.time() + 5))
+            if not android_webview.loading(device, window, cutoff.cap(.55)):
+                data = _observation_metadata(device, display, cutoff.cap(5))
                 xml, window_dump, pages, _ = data
                 loading, expected = _tree_readiness(xml, expected_text)
                 if expected_text and not expected:
@@ -126,7 +127,7 @@ def _ready_metadata(device, display, deadline, expected_text):
                 if ((xml or pages) and not loading and (newer_focus is None or newer_focus == focus)
                         and (not expected_text or expected)):
                     return data
-        time.sleep(min(.2, max(0, cutoff - time.time())))
+        time.sleep(min(.2, max(0, cutoff.remaining())))
     raise OperationError(504, "在时限内未确认页面就绪，请重新观察")
 
 
@@ -134,11 +135,12 @@ def _observe(device, deadline, include_screenshot=True, *, wait_ready=False, exp
     from .android_observation import describe
     from ai_phone.shared.android_frame_regions import sample_original
 
+    deadline = OperationDeadline.local(deadline)
     display = observation_io.display_state(device, deadline)
     if wait_ready:
         xml, window_dump, webview_pages, warnings = _ready_metadata(device, display, deadline, expected_text)
     else:
-        metadata_deadline = min(deadline - 1, time.time() + 5)
+        metadata_deadline = deadline.reserve(1).cap(5)
         xml, window_dump, webview_pages, warnings = _observation_metadata(device, display, metadata_deadline)
     # Capture once, directly after the evidence read, so a slow tree recovery
     # cannot annotate a screen captured before that recovery even started.
@@ -248,12 +250,15 @@ def _open_app(device, package, deadline):
 
 def execute(message: dict) -> dict:
     serial, action = message["serial"], message["action"]
-    deadline = message["deadline"]
+    deadline = received_deadline(message)
+    if deadline is None:
+        raise OperationError(400, "请求缺少操作截止时间")
     time_left(deadline)
     with device_activity.hold(serial) as acquired:
         if not acquired:
             raise OperationError(409, "设备正在维护")
         transport = device_transport(serial)
+        time_left(deadline)
         if action == "bind":
             return {"transport": transport, "android_observation": 1}
         if message.get("transport") != transport:
@@ -318,6 +323,6 @@ async def _run(client, message: dict) -> None:
 
 
 async def handle(client, message: dict) -> None:
-    task = asyncio.create_task(_run(client, message))
+    task = asyncio.create_task(_run(client, {**message, "deadline": received_deadline(message)}))
     _tasks.add(task)
     task.add_done_callback(_tasks.discard)

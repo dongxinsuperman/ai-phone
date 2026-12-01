@@ -1,7 +1,7 @@
 """Discovery fault injection: no real transport or simulator is accessed."""
 import threading
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from adbutils import AdbDeviceInfo
@@ -83,14 +83,16 @@ async def test_agent_android_discovery_excludes_proxies(monkeypatch, ignore_netw
     monkeypatch.setattr(android.adb, "device", adb_device)
 
     def make_driver(serial, *, setup_power):
-        return SimpleNamespace(device_info=lambda: DeviceInfo(serial=serial, platform="android"))
+        return SimpleNamespace(_read_device_info=lambda: (DeviceInfo(serial=serial, platform="android"), True))
 
     monkeypatch.setattr(android, "AndroidDriver", make_driver)
     devices = drivers.list_all_devices(include_offline=True)
     expected = local_devices if ignore_network else local_devices + loopback_devices + network_devices
 
     assert [d.serial for d in devices] == [d.serial for d in expected]
-    assert adb_device.call_args_list == [call(serial=d.serial) for d in expected if d.state == "device"]
+    assert sorted(args.kwargs["serial"] for args in adb_device.call_args_list) == sorted(
+        d.serial for d in expected if d.state == "device"
+    )
     adb_list.assert_called_once_with(extended=True)
 
     # The same discovery snapshot feeds the server's hello, native inventory and readiness.
@@ -119,6 +121,100 @@ async def test_agent_android_discovery_excludes_proxies(monkeypatch, ignore_netw
     await supervisor._tick_once()
     assert {request.args[1] for request in build_probe.call_args_list} == serials
     assert probe.await_count == len(serials)
+
+
+def test_android_discovery_caches_only_current_online_transports(monkeypatch):
+    rows = [AdbDeviceInfo("phone", "device", {"transport_id": "1"})]
+    reads, power_setups = [], []
+    settings = SimpleNamespace(android_setup_stay_awake=False)
+    monkeypatch.setattr(android, "_DISCOVERY_INFO", {})
+    monkeypatch.setattr(android, "_STAY_AWAKE_DONE", set())
+    monkeypatch.setattr(android, "get_settings", lambda: settings)
+    adb_list = Mock(side_effect=lambda **_: list(rows))
+    monkeypatch.setattr(android.adb, "list", adb_list)
+    monkeypatch.setattr(android.adb, "device", lambda serial: (serial, None))
+    monkeypatch.setattr(android, "AdbDevice", lambda client, *, serial, transport_id: (serial, transport_id))
+
+    class Driver:
+        def __init__(self, device, setup_power):
+            self.device = device
+            if setup_power and device[0] not in android._STAY_AWAKE_DONE:
+                power_setups.append(device)
+                android._STAY_AWAKE_DONE.add(device[0])
+
+        def _read_device_info(self):
+            reads.append(self.device)
+            return DeviceInfo(self.device[0], "android", model=f"scan-{len(reads)}", extra={"serial": "hw"}), True
+
+    monkeypatch.setattr(android, "AndroidDriver", Driver)
+    scan = android.list_android_devices
+    first, = scan()
+    first.extra["decorated"] = True
+    again, = scan()
+    assert again.model == first.model and again.extra == {"serial": "hw"}
+    assert reads == [("phone", 1)]
+
+    settings.android_setup_stay_awake = True
+    scan()
+    scan()
+    assert reads == [("phone", 1)] and power_setups == [("phone", 1)]
+
+    rows[:] = [AdbDeviceInfo("phone", "device", {"transport_id": "2"})]
+    assert scan()[0].model == "scan-2"
+    assert set(android._DISCOVERY_INFO) == {("phone", 2)}
+    rows[:] = [AdbDeviceInfo("phone", "offline", {"transport_id": "2"})]
+    assert scan(include_offline=True)[0].status == "offline"
+    assert not android._DISCOVERY_INFO
+    rows[:] = [AdbDeviceInfo("phone", "device", {"transport_id": "2"})]
+    assert scan()[0].model == "scan-3"
+    rows.clear()
+    assert scan() == [] and not android._DISCOVERY_INFO
+    rows[:] = [AdbDeviceInfo("phone", "device")]
+    assert scan()[0].model == "scan-4" and scan()[0].model == "scan-5"
+    assert reads == [("phone", 1), ("phone", 2), ("phone", 2), ("phone", None), ("phone", None)]
+    assert all(args.kwargs == {"extended": True} for args in adb_list.call_args_list)
+
+
+def test_android_cold_discovery_reads_concurrently_in_bounded_batches(monkeypatch):
+    barrier = threading.Barrier(2)
+    rows = [AdbDeviceInfo(f"phone-{i}", "device", {"transport_id": str(i)}) for i in range(1, 5)]
+    monkeypatch.setattr(android, "_DISCOVERY_INFO", {})
+    monkeypatch.setattr(android, "_DISCOVERY_WORKERS", 2)
+    monkeypatch.setattr(android.adb, "list", lambda *, extended: rows)
+    monkeypatch.setattr(android, "AdbDevice", lambda client, *, serial, transport_id: serial)
+
+    def driver(serial, **_):
+        def read():
+            barrier.wait(1)
+            return DeviceInfo(serial, "android"), True
+        return SimpleNamespace(_read_device_info=read)
+
+    monkeypatch.setattr(android, "AndroidDriver", driver)
+    assert [(info.serial, info.status) for info in android.list_android_devices()] == [
+        (row.serial, "online") for row in rows
+    ]
+
+
+def test_android_discovery_retries_a_partial_metadata_read(monkeypatch):
+    reads = Mock(side_effect=[OSError("getprop failed"), "hardware-serial"])
+
+    def getprop(name):
+        return reads() if name == "ro.serialno" else "metadata"
+
+    device = SimpleNamespace(serial="phone", getprop=getprop, window_size=lambda: SimpleNamespace(width=10, height=20))
+    rows = [AdbDeviceInfo("phone", "device", {"transport_id": "3"})]
+    monkeypatch.setattr(android, "_DISCOVERY_INFO", {})
+    monkeypatch.setattr(android, "get_settings", lambda: SimpleNamespace(android_setup_stay_awake=False))
+    monkeypatch.setattr(android.adb, "list", lambda *, extended: rows)
+    monkeypatch.setattr(android, "AdbDevice", lambda *_, **__: device)
+
+    first, = android.list_android_devices()
+    assert first.status == "online" and not first.extra["adb_hardware_serial"]
+    assert not android._DISCOVERY_INFO
+    for _ in range(2):
+        recovered, = android.list_android_devices()
+        assert recovered.extra["adb_hardware_serial"] == "hardware-serial"
+    assert reads.call_count == 2
 
 
 def test_timed_out_platform_retains_snapshot_without_repeated_threads(monkeypatch):

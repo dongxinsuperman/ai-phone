@@ -197,6 +197,7 @@ async def test_ios_dual_channel_shares_lease_and_rejects_old_frames(client, app,
     png = image.getvalue()
 
     async def deliver(agent, message):
+        message = message()
         assert agent == "agent" and message["serial"] == serial and message["platform"] == "ios"
         expected = P.MSG_MOBILE_SIMULATOR_OPERATION if simulator else P.MSG_IOS_USB_OPERATION
         assert message["type"] == expected

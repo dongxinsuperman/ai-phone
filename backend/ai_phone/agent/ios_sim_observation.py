@@ -20,13 +20,14 @@ from ai_phone.shared.mobile_frame import build_frame
 from .drivers.ios_simulator_driver import get_sim_endpoint
 from .ios_sim_snapshot import _INPUT_TYPES, from_xctest, native_keyboard
 from .mobile_sim_errors import MobileSimError
+from .operation_deadline import OperationDeadline, seconds_left
 
 _ACTIONS = ("observe", "screenshot", "tap", "scroll", "input", "open_app", "home", "back")
 _ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
 
 
 def _remaining(deadline):
-    left = deadline - time.time()
+    left = seconds_left(deadline)
     if left <= 0:
         raise MobileSimError(504, "iOS 设备请求超时")
     return left
@@ -127,7 +128,7 @@ def _connection(serial, deadline, binding=None):
             yield wda, generation
 
 
-def bind(serial: str, deadline: float) -> dict:
+def bind(serial: str, deadline: OperationDeadline | float) -> dict:
     with _connection(serial, deadline) as (_, identity):
         return {"binding": identity, "action_types": list(_ACTIONS)}
 
@@ -181,7 +182,7 @@ def _duo_foreground(wda):
     finally:
         # Restore even if a read or action consumed the request deadline. Restoration is
         # scoped to the same live WDA session; it neither operates the device nor changes a successor.
-        restore = _Wda(wda.client, wda.endpoint, time.time() + 2.0)
+        restore = _Wda(wda.client, wda.endpoint, OperationDeadline.after(2.0))
         restore.sid = wda.sid
         if restore.request("GET", "/status").get("sessionId") == wda.sid:
             current = restore.session("GET", "/appium/settings") or {}

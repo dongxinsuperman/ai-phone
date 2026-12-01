@@ -10,7 +10,6 @@
 """
 from __future__ import annotations
 
-import os
 import tempfile
 import uuid
 from pathlib import Path
@@ -18,6 +17,7 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from loguru import logger
 
 from ai_phone.config import get_settings
 from ai_phone.server import db as db_module
@@ -121,6 +121,33 @@ def test_agent_ws_bad_token_rejected(ws_app):
         with pytest.raises(Exception):
             with client.websocket_connect("/ws/agent?token=WRONG") as _:
                 pass
+
+
+@pytest.mark.parametrize("send_hello", [False, True])
+def test_agent_ws_logs_client_close_details(ws_app, send_hello):
+    token = get_settings().agent_token
+    records = []
+    sink = logger.add(lambda entry: records.append(entry.record["extra"]),
+                      filter=lambda rec: rec["message"].startswith("Agent 断开 |"))
+    try:
+        with TestClient(ws_app) as client:
+            with client.websocket_connect(f"/ws/agent?token={token}") as agent:
+                if send_hello:
+                    agent.send_json({"type": "hello", "agent_id": "closing-agent", "devices": []})
+                    agent.send_json({"type": "ping"})
+                    _recv_until(agent, "pong")
+                agent.close(code=1011, reason="test disconnect")
+    finally:
+        logger.remove(sink)
+    closed, = records
+    assert closed["close_code"] == 1011 and closed["close_reason"] == "test disconnect"
+    assert closed["connection_generation"] > 0 and closed["lifetime_sec"] >= 0
+    if send_hello:
+        assert closed["agent_id"] == "closing-agent"
+        assert closed["last_received_age_sec"] >= 0 and closed["last_sent_age_sec"] >= 0
+    else:
+        assert closed["agent_id"] is None
+        assert closed["last_received_age_sec"] is None and closed["last_sent_age_sec"] is None
 
 
 def _wait_device_online(client, serial: str, timeout: float = 2.0):

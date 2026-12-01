@@ -1,8 +1,13 @@
 import pytest
 import json
 import asyncio
+import errno
+import os
 import threading
 from types import SimpleNamespace
+
+from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
+from websockets.frames import Close
 
 from ai_phone.agent import ws_client as ws_client_module
 from ai_phone.agent.ws_client import AgentWSClient
@@ -25,17 +30,19 @@ class MessageWs:
         self.messages = iter(messages)
         self.sent = []
 
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
+    async def recv(self):
         try:
             return json.dumps(next(self.messages))
         except StopIteration:
-            raise StopAsyncIteration
+            raise ConnectionClosedOK(Close(1000, ""), Close(1000, ""), True) from None
 
     async def send(self, message):
         self.sent.append(json.loads(message))
+
+
+async def receive_messages(client):
+    with pytest.raises(ConnectionClosedOK):
+        await client._recv_loop()
 
 
 @pytest.mark.asyncio
@@ -319,7 +326,7 @@ async def test_slow_vm_probe_does_not_block_run_cancel_or_pong():
         {"type": P.MSG_PING, "ts": 10},
     ])
     try:
-        await client._recv_loop()
+        await receive_messages(client)
         await asyncio.wait_for(entered.wait(), 1)
         assert cancelled == ["run-1"]
         assert {"type": P.MSG_PONG, "ts": 10} in client._ws.sent
@@ -348,7 +355,7 @@ async def test_slow_probes_do_not_take_lifecycle_execution_slots():
         {"type": P.MSG_VM_STOP, "vm_id": "A"},
     ])
     try:
-        await client._recv_loop()
+        await receive_messages(client)
         await asyncio.wait_for(stopped.wait(), 1)
     finally:
         release.set()
@@ -378,7 +385,7 @@ async def test_vm_commands_order_same_machine_and_allow_other_machine():
         {"type": P.MSG_VM_DELETE, "vm_id": "B"},
     ])
     try:
-        await client._recv_loop()
+        await receive_messages(client)
         await asyncio.wait_for(started.wait(), 1)
         await asyncio.wait_for(other_done.wait(), 1)
         assert ("A", P.MSG_VM_STOP) not in operations
@@ -408,7 +415,7 @@ async def test_vm_command_admission_rejects_without_claiming_cleanup():
         for i in range(3)
     ])
     try:
-        await client._recv_loop()
+        await receive_messages(client)
         assert len(client._vm_tasks) == 2
         rejected = client._ws.sent[0]
         assert rejected["type"] == P.MSG_HARMONY_VM_STATUS
@@ -438,7 +445,7 @@ async def test_vm_handler_exception_reports_failure_and_does_not_break_lane():
         {"type": P.MSG_VM_STOP, "vm_id": "A", "request_id": "stop"},
         {"type": P.MSG_VM_DELETE, "vm_id": "A", "request_id": "delete"},
     ])
-    await client._recv_loop()
+    await receive_messages(client)
     await asyncio.gather(*client._vm_tasks)
     assert operations == [P.MSG_VM_STOP, P.MSG_VM_DELETE]
     assert client._ws.sent[0]["request_id"] == "stop"
@@ -452,10 +459,7 @@ async def test_send_failure_closes_transport_and_wakes_session():
     closed = []
 
     class FailedWs:
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
+        async def recv(self):
             await never.wait()
 
         async def send(self, _raw):
@@ -473,6 +477,70 @@ async def test_send_failure_closes_transport_and_wakes_session():
     await asyncio.wait_for(session, 1)
     assert closed == [True]
     assert client._send_failed.is_set()
+
+
+@pytest.mark.parametrize("end", ["normal", "abnormal", "send"])
+async def test_session_logs_close_frames_and_last_control_traffic(monkeypatch, end):
+    client = make_client(device_provider=lambda: [], ping_interval=999, rescan_interval=999)
+    seen = []
+
+    class SessionWs(MessageWs):
+        async def send(self, raw):
+            if end == "send" and json.loads(raw)["type"] == P.MSG_PONG:
+                client._stop.set()
+                raise BrokenPipeError(errno.EPIPE, "write failed")
+            await super().send(raw)
+
+        async def recv(self):
+            try:
+                return await super().recv()
+            except ConnectionClosedOK:
+                client._stop.set()
+                if end == "abnormal":
+                    raise ConnectionClosedError(Close(1011, "peer read failed"), Close(1001, "closing"), True)
+                if end == "send":
+                    await asyncio.Future()
+                raise
+
+        async def close(self):
+            pass
+
+    class Connect:
+        async def __aenter__(self):
+            return SessionWs([{"type": P.MSG_PONG}, {"type": P.MSG_PING}])
+
+        async def __aexit__(self, *_):
+            pass
+
+    async def start(client):
+        await client.send({"type": P.MSG_PING})
+
+    client.on_connect(start)
+    monkeypatch.setattr(ws_client_module, "ws_connect", lambda *_, **__: Connect())
+    sink = ws_client_module.logger.add(
+        lambda entry: seen.append(entry.record["extra"]),
+        filter=lambda rec: rec["message"].startswith("Agent 控制连接结束"),
+    )
+    try:
+        await asyncio.wait_for(client.run_forever(), 2)
+    finally:
+        ws_client_module.logger.remove(sink)
+    exit_log, = seen
+    assert exit_log["connection_generation"] == 1 and exit_log["pid"] == os.getpid()
+    for key in ("lifetime_sec", "last_received_age_sec", "last_sent_age_sec", "last_json_ping_sent_age_sec",
+                "last_json_ping_received_age_sec", "last_json_pong_received_age_sec"):
+        assert exit_log[key] >= 0
+    if end == "send":
+        assert exit_log["exit_trigger"] == "ws-send-failure"
+        assert exit_log["error_type"] == "BrokenPipeError" and exit_log["error_code"] == errno.EPIPE
+        assert exit_log["last_json_pong_sent_age_sec"] is None
+    else:
+        assert exit_log["exit_trigger"] == "ws-recv"
+        expected = ({"code": 1011, "reason": "peer read failed"}, {"code": 1001, "reason": "closing"})
+        if end == "normal":
+            expected = ({"code": 1000, "reason": ""}, {"code": 1000, "reason": ""})
+        assert (exit_log["close_rcvd"], exit_log["close_sent"]) == expected
+        assert exit_log["last_json_pong_sent_age_sec"] >= 0
 
 
 @pytest.mark.asyncio

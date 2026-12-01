@@ -5,6 +5,7 @@ import asyncio
 import json
 import secrets
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
@@ -13,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response, WebSocke
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from loguru import logger
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -35,6 +37,7 @@ router = APIRouter(tags=["ai-connect"])
 BASE = "/api/ai-connect"
 NO_CACHE = {"Cache-Control": "no-store"}
 LEASE_SECONDS = 30 * 60
+_UNAVAILABLE_LOG_INTERVAL = 10.0
 
 
 class FrameRequestError(BaseModel):
@@ -91,6 +94,21 @@ class DirectAccess:
     def __init__(self):
         self.leases = {}
         self.tickets = {}
+        self._unavailable_counts: Counter[str] = Counter()
+        self._unavailable_report: asyncio.TimerHandle | None = None
+
+    def native_unavailable(self, protocol: str) -> None:
+        self._unavailable_counts[protocol] += 1
+        if self._unavailable_report is None:
+            self._unavailable_report = asyncio.get_running_loop().call_later(
+                _UNAVAILABLE_LOG_INTERVAL, self._report_native_unavailable,
+            )
+
+    def _report_native_unavailable(self) -> None:
+        counts = dict(self._unavailable_counts)
+        self._unavailable_counts.clear()
+        self._unavailable_report = None
+        logger.bind(close_code=1013, counts=counts).warning("AI 直连宿主暂不可用 | 1013 counts={}", counts)
 
     def lookup(self, ident, request):
         lease = self.leases.get(ident)
@@ -195,6 +213,7 @@ async def native_socket(ident: str, ws: WebSocket):
     except HTTPException as exc:
         if exc.status_code == 503:
             # The client can reconnect with the same lease when its ADB host returns.
+            direct.native_unavailable("adb")
             await ws.accept()
             await ws.close(code=1013, reason="ADB host temporarily unavailable")
         else:
@@ -218,6 +237,7 @@ async def native_hdc_socket(ident: str, ws: WebSocket):
         host = direct.check_hdc_device(lease, store, hub)
     except HTTPException as exc:
         if exc.status_code == 503:
+            direct.native_unavailable("hdc")
             await ws.accept()
             await ws.close(code=1013, reason="HDC host temporarily unavailable")
         else:
@@ -242,6 +262,7 @@ async def native_webkit_socket(ident: str, ws: WebSocket):
         host = direct.check_wda_device(lease, store, hub)
     except HTTPException as exc:
         if exc.status_code == 503:
+            direct.native_unavailable("webkit")
             await ws.accept()
             await ws.close(code=1013, reason="Web Inspector device temporarily unavailable")
         else:
