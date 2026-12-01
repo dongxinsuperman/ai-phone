@@ -17,11 +17,13 @@ if __package__:
         FIRMWARE_COMMANDS, FIRMWARE_REQUEST, FRAME_LENGTH, MAX_FIRMWARE_BYTES, PORT_ERROR, PORT_READY, PORT_REQUEST,
         PortStreams, arguments, firmware_file_index, frame, port_rule,
     )
+    from .hdc_proxy import listen_hdc_proxy
 else:
     from hdc_ports import (
         FIRMWARE_COMMANDS, FIRMWARE_REQUEST, FRAME_LENGTH, MAX_FIRMWARE_BYTES, PORT_ERROR, PORT_READY, PORT_REQUEST,
         PortStreams, arguments, firmware_file_index, frame, port_rule,
     )
+    from hdc_proxy import listen_hdc_proxy
 
 
 _OPEN_TIMEOUT = 6
@@ -284,7 +286,11 @@ async def attach(instance, lease, *, web_inspector=False):
             writer.close()
             connections.discard(task)
 
-    server = await asyncio.start_server(bridge, "127.0.0.1", 0)
+    hdc_marker = None
+    if protocol == "hdc-connect":
+        server, hdc_marker = await listen_hdc_proxy(bridge)
+    else:
+        server = await asyncio.start_server(bridge, "127.0.0.1", 0)
     address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
 
     async def invoke(*args):
@@ -317,15 +323,22 @@ async def attach(instance, lease, *, web_inspector=False):
             print(json.dumps(result), flush=True)
             await stopped.wait()
         finally:
-            server.close()
-            await server.wait_closed()
-            for task in list(connections):
-                task.cancel()
-            await asyncio.gather(*list(connections), return_exceptions=True)
-            if protocol == "hdc-connect":
-                await invoke("hdc", "tconn", address, "-remove")
-            elif protocol == "adb-connect":
-                await invoke("adb", "disconnect", address)
+            stopped.set()
+            try:
+                tasks = list(connections)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                if hdc_marker is not None:
+                    # Keep the marker live until the target is removed from the shared HDC server.
+                    await invoke("hdc", "tconn", address, "-remove")
+            finally:
+                if hdc_marker is not None:
+                    hdc_marker.close()
+                server.close()
+                await server.wait_closed()
+                if protocol == "adb-connect":
+                    await invoke("adb", "disconnect", address)
 
 
 if __name__ == "__main__":

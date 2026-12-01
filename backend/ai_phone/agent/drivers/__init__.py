@@ -86,7 +86,9 @@ try:  # pragma: no cover
 except Exception:  # noqa: BLE001
     HarmonyDriver = None  # type: ignore[assignment]
 
-    def list_harmony_devices(include_offline: bool = False) -> List[DeviceInfo]:  # type: ignore[misc]
+    def list_harmony_devices(  # type: ignore[misc]
+        include_offline: bool = False, *, exclude_forwarded_hdc: bool = False,
+    ) -> List[DeviceInfo]:
         return []
 
     def open_harmony_driver(serial: str, **_kw):  # type: ignore[misc]
@@ -132,7 +134,7 @@ def list_all_devices(include_offline: bool = False) -> List[DeviceInfo]:
     scanners = (
         ("android", android_scanner),
         ("ios", list_ios_devices),
-        ("harmony", list_harmony_devices),
+        ("harmony", partial(list_harmony_devices, exclude_forwarded_hdc=True)),
         (PLATFORM_IOS_SIM, list_ios_simulators),
     )
     with _SCAN_LOCK:

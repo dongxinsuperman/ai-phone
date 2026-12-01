@@ -1078,6 +1078,9 @@ def _apply_harmony_snapshot_debounce(infos: List[Any]) -> List[Any]:
     两台设备中只漏一台时，不会把另一台的新数据也回滚。真拔线
     连续达到阈值后仍会被正常摘除，这不是永久伪装 online 的兜底。
     """
+    from ai_phone.ai_connect.hdc_proxy import forwarded_hdc_targets
+    from .drivers import was_last_device_scan_ok
+
     non_harmony = [i for i in infos if getattr(i, "platform", None) != "harmony"]
     current = {
         str(getattr(info, "serial", "") or ""): info
@@ -1085,6 +1088,16 @@ def _apply_harmony_snapshot_debounce(infos: List[Any]) -> List[Any]:
         if getattr(info, "platform", None) == "harmony"
         and str(getattr(info, "serial", "") or "")
     }
+
+    # A stale alias may now belong to a newly attached local proxy.
+    retained = _last_harmony_snapshot.keys() - current.keys()
+    if not was_last_device_scan_ok("harmony"):
+        retained.update(current)
+    for serial in forwarded_hdc_targets(retained):
+        current.pop(serial, None)
+        _last_harmony_snapshot.pop(serial, None)
+        _harmony_scan_misses.pop(serial, None)
+        _stale_harmony_snapshot_serials.discard(serial)
 
     for serial, info in current.items():
         _last_harmony_snapshot[serial] = info

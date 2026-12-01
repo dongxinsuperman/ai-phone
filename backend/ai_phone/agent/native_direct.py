@@ -101,7 +101,9 @@ class NativeDeviceAccess:
         wda_devices = {serial: device.devid for serial, device in usb.items()}
         simulators = {serial: generation for serial, (_, generation) in self.simulators.items()}
         try:
-            hdc_devices = harmony_native.inventory(client.online_device_serials("harmony"))
+            hdc_devices = await asyncio.to_thread(
+                harmony_native.inventory, client.online_device_serials("harmony"),
+            )
         except Exception:
             logger.exception("AI 直连鸿蒙设备清单采集失败")
             hdc_devices = {}

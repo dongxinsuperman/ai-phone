@@ -1,20 +1,24 @@
 """Harmony native HDC uses the same device lock as the existing native channels."""
 import asyncio
+import errno
 import io
 import json
 import shlex
 import struct
 from pathlib import Path
 from types import SimpleNamespace
+from zipfile import ZipFile
 
 import pytest
 from PIL import Image
 from websockets.exceptions import ConnectionClosedOK
+from websockets.legacy.server import serve
 
 from ai_phone.agent import hdc_host
 from ai_phone.agent.hdc_host import _firmware_tunnel, forward, pinned_handshake
-from ai_phone.ai_connect import api, connect_client, hdc, unified
+from ai_phone.ai_connect import api, connect_client, hdc, hdc_proxy, unified
 from ai_phone.ai_connect.agent_channel import NativeAgentChannel
+from ai_phone.ai_connect.client_bundle import client_bundle
 from ai_phone.ai_connect.hdc_ports import FIRMWARE_REQUEST, MAX_FIRMWARE_BYTES, PortStreams, frame
 from ai_phone.server.hub import Hub
 from ai_phone.server.models import Device
@@ -46,6 +50,114 @@ def test_native_hdc_host_handshake_pins_one_device():
     assert wire[16:48] == b"USB001".ljust(32, b"\0")
     with pytest.raises(ValueError):
         pinned_handshake(padded[:12] + b"USB002".ljust(32, b"\0"), "USB001", banner)
+
+
+def test_hdc_zipapp_contains_the_local_proxy_responder():
+    with ZipFile(io.BytesIO(client_bundle())) as bundle:
+        assert "hdc_proxy.py" in bundle.namelist()
+
+
+async def test_hdc_proxy_retries_an_ephemeral_udp_port_conflict(monkeypatch):
+    loop = asyncio.get_running_loop()
+    bind_marker = loop.create_datagram_endpoint
+    start_server = asyncio.start_server
+    listeners = []
+
+    async def start(*args, **kwargs):
+        listener = await start_server(*args, **kwargs)
+        listeners.append(listener)
+        return listener
+
+    async def bind(*args, **kwargs):
+        if len(listeners) == 1:
+            raise OSError(errno.EADDRINUSE, "UDP port already in use")
+        return await bind_marker(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "start_server", start)
+    monkeypatch.setattr(loop, "create_datagram_endpoint", bind)
+    server, marker = await hdc_proxy.listen_hdc_proxy(lambda _reader, writer: writer.close())
+    try:
+        failed, active = listeners
+        assert not failed.is_serving()
+        assert active is server and active.is_serving()
+    finally:
+        marker.close()
+        server.close()
+        await server.wait_closed()
+
+
+async def test_hdc_connector_marks_its_port_before_tconn_and_keeps_tcp_bytes_native(monkeypatch):
+    listening = asyncio.get_running_loop().create_future()
+    destination = []
+    hdc_calls = []
+    remote_packets = []
+    other_tcp_connections = []
+    reader = writer = None
+
+    async def local_hdc(*args, **_):
+        hdc_calls.append(args)
+        if args[:2] == ("hdc", "tconn"):
+            address = args[2]
+            assert await asyncio.to_thread(hdc_proxy.forwarded_hdc_targets, {address}) == {address}
+            if args[-1] == "-remove" and reader is not None:
+                assert await asyncio.wait_for(reader.read(), 1) == b""
+            if not destination:
+                destination.append(address)
+
+        async def communicate():
+            return (destination[0].encode(), b"") if args == ("hdc", "list", "targets") else (b"", b"")
+
+        return SimpleNamespace(returncode=0, communicate=communicate)
+
+    def report(result, **kwargs):
+        if not kwargs.get("file"):
+            listening.set_result(json.loads(result)["hdc_serial"])
+
+    async def upstream(ws):
+        remote_packets.append(await ws.recv())
+        await ws.send(b"HW-reply")
+        await ws.wait_closed()
+
+    async def ordinary_device(_reader, writer):
+        other_tcp_connections.append(True)
+        writer.close()
+
+    monkeypatch.setattr(connect_client.asyncio, "create_subprocess_exec", local_hdc)
+    monkeypatch.setattr(connect_client, "print", report, raising=False)
+    async with (
+        serve(upstream, "127.0.0.1", 0) as remote,
+        await asyncio.start_server(ordinary_device, "127.0.0.1", 0) as ordinary,
+    ):
+        instance = f"http://127.0.0.1:{remote.sockets[0].getsockname()[1]}"
+        ordinary_address = f"127.0.0.1:{ordinary.sockets[0].getsockname()[1]}"
+        lease = {"serial": "harmony-vm:managed", "token": "test", "native": {
+            "protocol": "hdc-connect", "url": "/ws/ai-connect/sessions/test/hdc",
+        }}
+        connector = asyncio.create_task(connect_client.attach(instance, lease))
+        try:
+            address = await asyncio.wait_for(listening, 2)
+            marked = await asyncio.to_thread(hdc_proxy.forwarded_hdc_targets, {address, ordinary_address, "USB"})
+            assert marked == {address}
+            assert not remote_packets and not other_tcp_connections
+
+            host, _, port = address.partition(":")
+            reader, writer = await asyncio.open_connection(host, int(port))
+            writer.write(b"HW-native")
+            await writer.drain()
+            assert await asyncio.wait_for(reader.readexactly(8), 2) == b"HW-reply"
+            assert remote_packets == [b"HW-native"]
+        finally:
+            connector.cancel()
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(connector, 2)
+            finally:
+                if writer is not None:
+                    writer.close()
+                    await writer.wait_closed()
+
+    assert hdc_calls == [("hdc", "tconn", address), ("hdc", "list", "targets"), ("hdc", "tconn", address, "-remove")]
+    assert await asyncio.to_thread(hdc_proxy.forwarded_hdc_targets, {address}) == set()
 
 
 @pytest.mark.asyncio

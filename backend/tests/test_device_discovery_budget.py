@@ -6,12 +6,16 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from adbutils import AdbDeviceInfo
 
-from ai_phone.agent import drivers, main as agent_main
-from ai_phone.agent.drivers import android
+from ai_phone.agent import drivers, harmony_native, main as agent_main
+from ai_phone.agent.drivers import android, harmony, hdc
 from ai_phone.agent.drivers.base import DeviceInfo
+from ai_phone.agent.harmony_vm import registry
+from ai_phone.agent.harmony_vm.manager import HarmonyVmManager, HarmonyVmRuntime
 from ai_phone.agent.health import supervisor as readiness
 from ai_phone.agent.health.probe import ProbeOutcome
+from ai_phone.agent.native_direct import NativeDeviceAccess
 from ai_phone.agent.ws_client import AgentWSClient
+from ai_phone.ai_connect import hdc_proxy
 from ai_phone.config import Settings
 from ai_phone.shared import protocol as P
 
@@ -124,6 +128,66 @@ async def test_agent_android_discovery_excludes_proxies(monkeypatch, ignore_netw
     await supervisor._tick_once()
     assert {request.args[1] for request in build_probe.call_args_list} == serials
     assert probe.await_count == len(serials)
+
+
+async def test_agent_harmony_discovery_excludes_only_marked_proxy(monkeypatch, tmp_path):
+    usb, managed, manual, network, proxy = (
+        "USB-HARMONY", "127.0.0.1:10008", "127.0.0.1:5555", "10.0.0.10:5555", "127.0.0.1:56409",
+    )
+    monkeypatch.setattr(drivers, "list_harmony_devices", harmony.list_harmony_devices)
+    monkeypatch.setattr(harmony, "hdc_available", lambda: True)
+    monkeypatch.setattr(harmony, "_HMDRIVER2_AVAILABLE", True)
+    targets = "\n".join(f"{serial} {kind} Connected" for serial, kind in (
+        (usb, "USB"), (managed, "TCP"), (manual, "TCP"), (network, "TCP"), (proxy, "TCP"),
+    ))
+    monkeypatch.setattr(hdc, "hdc_run", lambda *_, **__: targets)
+    monkeypatch.setattr(harmony, "get_settings", lambda: SimpleNamespace(harmony_setup_stay_awake=True))
+
+    def marked(serials):
+        return {proxy}.intersection(serials)
+
+    for module in (harmony, harmony_native, hdc_proxy):
+        monkeypatch.setattr(module, "forwarded_hdc_targets", marked)
+
+    driver = Mock(side_effect=lambda serial, **_: SimpleNamespace(
+        device_info=lambda: DeviceInfo(serial, "harmony"),
+    ))
+    monkeypatch.setattr(harmony, "HarmonyDriver", driver)
+    for name in ("_VM_CONNECTIONS", "_HDC_OWNERS", "_FOLDED_SCREEN_WIDTHS"):
+        monkeypatch.setattr(registry, name, {})
+    registry.register_managed_vm("managed", managed, "vm-lease")
+    manager = HarmonyVmManager(runtime_dir=tmp_path)
+    manager._runtimes["managed"] = HarmonyVmRuntime(
+        vm_id="managed", name="Managed", instance_name="managed", instance_path=str(tmp_path), image_root="",
+        hdc_port=10008, hdc_serial=managed, lease_token="vm-lease", ready=True,
+    )
+    monkeypatch.setattr(agent_main, "_harmony_vm_manager", manager)
+    for name in ("_android_vm_manager", "_ios_sim_manager"):
+        monkeypatch.setattr(agent_main, name, None)
+    for name in ("_serial_platform", "_serial_screen_size", "_serial_product_type", "_serial_vm_ids",
+                 "_harmony_scan_misses"):
+        monkeypatch.setattr(agent_main, name, {})
+    monkeypatch.setattr(agent_main, "_stale_harmony_snapshot_serials", set())
+    monkeypatch.setattr(agent_main, "_last_good_ios_snapshot", [])
+    # An earlier ordinary device may have left a cached row for the same address.
+    monkeypatch.setattr(agent_main, "_last_harmony_snapshot", {proxy: DeviceInfo(proxy, "harmony")})
+
+    sent = AsyncMock(return_value=True)
+    client = AgentWSClient("ws://unused", "unused", "agent", "test", device_provider=agent_main._device_provider)
+    monkeypatch.setattr(client, "send", sent)
+    native = NativeDeviceAccess(client)
+    await client._on_connected()
+    await native.publish(client)
+
+    assert [call.args[0] for call in driver.call_args_list] == [usb, managed, manual, network]
+    assert all(call.kwargs == {"setup_power": True} for call in driver.call_args_list)
+    hello, inventory = [call.args[0] for call in sent.await_args_list]
+    expected = {usb, "harmony-vm:managed", manual, network}
+    assert hello["type"] == P.MSG_HELLO and {d["serial"] for d in hello["devices"]} == expected
+    assert agent_main._serial_platform == dict.fromkeys(expected, "harmony")
+    assert proxy not in agent_main._last_harmony_snapshot
+    assert inventory["type"] == P.MSG_AI_DIRECT_INVENTORY and set(inventory["hdc_devices"]) == expected
+    assert harmony_native.inventory(expected | {proxy}) == inventory["hdc_devices"]
 
 
 def test_android_discovery_caches_only_current_online_transports(monkeypatch):

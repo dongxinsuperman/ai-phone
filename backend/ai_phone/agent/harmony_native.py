@@ -8,6 +8,7 @@ import time
 from contextlib import suppress
 
 from ai_phone.ai_connect.hdc import valid_device, valid_identity
+from ai_phone.ai_connect.hdc_proxy import forwarded_hdc_targets
 
 from .harmony_vm.registry import managed_vm_owner, resolve_harmony_serial
 
@@ -15,9 +16,9 @@ from .harmony_vm.registry import managed_vm_owner, resolve_harmony_serial
 _LOOPBACK = re.compile(r"127\.0\.0\.1:([0-9]{1,5})")
 
 
-def inventory(serials):
+def inventory(serials: set[str]):
     result = {}
-    for serial in serials:
+    for serial in serials - forwarded_hdc_targets(serials):
         if not serial.startswith("harmony-vm:"):
             if valid_device(serial) and managed_vm_owner(serial) is None:
                 result[serial] = hashlib.sha256(f"hdc-device\0{serial}".encode()).hexdigest()

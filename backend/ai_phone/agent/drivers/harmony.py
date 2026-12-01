@@ -34,6 +34,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image
 from loguru import logger
 
+from ai_phone.ai_connect.hdc_proxy import forwarded_hdc_targets
 from ai_phone.config import get_settings
 
 from .base import AlbumSaveResult, BaseDriver, DeviceInfo
@@ -1366,7 +1367,7 @@ def _harmony_screen_is_on(hidumper_out: str) -> bool:
 # ----------------------------------------------------------------------
 # 设备发现
 # ----------------------------------------------------------------------
-def list_harmony_devices(include_offline: bool = False) -> List[DeviceInfo]:
+def list_harmony_devices(include_offline: bool = False, *, exclude_forwarded_hdc: bool = False) -> List[DeviceInfo]:
     """扫描 hdc 已识别的鸿蒙设备。
 
     - hdc 不在 PATH / hdc server 未起 → 返空（不抛，不要让整机扫描爆炸）
@@ -1384,7 +1385,10 @@ def list_harmony_devices(include_offline: bool = False) -> List[DeviceInfo]:
         logger.debug("hdc list_targets 失败，跳过鸿蒙扫描: {}", exc)
         return []
 
+    forwarded = forwarded_hdc_targets(t.serial for t in targets) if exclude_forwarded_hdc else set()
     for t in targets:
+        if t.serial in forwarded:
+            continue
         status_lower = t.status.lower()
         if status_lower != "connected":
             if include_offline:
