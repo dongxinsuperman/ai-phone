@@ -811,7 +811,7 @@ class SubmissionScheduler:
             # 恢复下行路由：bind 到 Run 启动时的 agent_id（Agent 在线场景下同进程重连
             # agent_id 不变 → stop_run 可达；agent 真没了则 send_to_run 返回 False，无害）。
             if agent_id:
-                await self._hub.bind_run(run_id, agent_id)
+                await self._hub.bind_run(run_id, agent_id, serial=serial)
             # 还原已跑时长，保持 1h item TTL 的绝对截止不被重启刷新。
             started_mono = time.monotonic()
             if started_at is not None:

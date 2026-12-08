@@ -27,6 +27,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ai_phone.ai_connect.android import hardware_serial, is_local_emulator
 from ai_phone.config import get_settings
 from ai_phone.server.app_install.service import handle_result as handle_app_install_result
 from ai_phone.server.app_uninstall import get_app_uninstall_waiter
@@ -56,7 +57,7 @@ from ..ios_sim.service import (
 from ..lockstore import DeviceLockStore
 from ..models import Device, Run, RunLog, RunStep
 from ..db import get_session_factory
-from ..hub import Hub
+from ..hub import AgentConn, Hub
 from ._deps import (
     get_hub,
     get_lock_store,
@@ -265,65 +266,42 @@ async def agent_ws(
     agent_id = str(first.get("agent_id") or "").strip()
     agent_name = str(first.get("agent_name") or agent_id or "unknown").strip()
     host_os = str(first.get("host_os") or "unknown")
-    devices = first.get("devices") or []
 
     if not agent_id:
         await ws.close(code=status.WS_1002_PROTOCOL_ERROR, reason="missing agent_id")
         return
 
     host_id = str(first.get("host_id") or "").strip()[:64]
-    devices = await filter_managed_devices_for_agent(agent_id, devices)
-    devices = await _filter_managed_vm_devices(agent_id, devices, host_id=host_id)
-    serials = {str(d.get("serial")) for d in devices if d.get("serial")}
-    conn = await hub.register_agent(agent_id, agent_name, host_os, ws, host_id=host_id)
-    hub.set_agent_capabilities(agent_id, first.get("capabilities"))
-    if host_id and hub.agent_supports(agent_id, P.CAP_AI_DIRECT_NATIVE):
-        from ai_phone.ai_connect.agent_channel import NativeAgentChannel
-
-        conn.native_channel = NativeAgentChannel(conn)
-    await hub.set_devices(agent_id, serials)
-    await _upsert_devices(agent_id, devices, hub)
-
-    logger.info("Agent hello | id={} devices={}", agent_id, sorted(serials))
-
-    # Distributed Agent Brain：Agent 连接后立即下发"可下发执行配置"快照。
-    # Agent 用它覆盖本机 Settings（仅下发集字段；连接/签名/本机路径不受影响）。
-    # 配置变更走"改 Server 配置 + 重启 → Agent 重连重新拉"，无需运行时推送。
+    conn = None
     try:
-        from ai_phone.config import build_downlink_config  # noqa: PLC0415
+        conn = await hub.register_agent(agent_id, agent_name, host_os, ws, host_id=host_id)
+        if hub.agent_connection(agent_id) is not conn:
+            return
+        hub.set_agent_capabilities(agent_id, first.get("capabilities"))
+        if host_id and hub.agent_supports(agent_id, P.CAP_AI_DIRECT_NATIVE):
+            from ai_phone.ai_connect.agent_channel import NativeAgentChannel
 
-        await hub.send_to_agent(
-            agent_id,
-            {"type": P.MSG_AGENT_CONFIG, "config": build_downlink_config()},
-        )
-        logger.info("已向 Agent {} 下发执行配置", agent_id)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(
-            "向 Agent {} 下发配置失败（VLM Run 未应用配置会拒绝执行，等待后续补发）：{}",
-            agent_id,
-            exc,
-        )
+            conn.native_channel = NativeAgentChannel(conn)
+        serials = await _apply_device_snapshot(hub, conn, first.get("devices") or [])
+        if hub.agent_connection(agent_id) is not conn:
+            return
+        logger.info("Agent hello | id={} devices={}", agent_id, sorted(serials))
 
-    # 兜底：agent 重启 / 故障切换时，浏览器 ws 可能并没有断（不会重新触发
-    # /ws/browser 里的 start_mirror）。这里在新 agent 注册完成后，主动检查每
-    # 个 serial 是否已经有浏览器订阅，有就补一次 start_mirror，避免画面"卡死
-    # 在最后一帧"。
-    for sn in serials:
-        if hub.subscriber_count(sn) > 0:
-            ok = await hub.send_to_serial(
-                sn, {"type": P.MSG_START_MIRROR, "serial": sn}
-            )
-            logger.info(
-                "Agent 重连后补发 start_mirror | serial={} ok={}", sn, ok
-            )
+        # Agent applies only the settings eligible for Server downlink.
+        try:
+            from ai_phone.config import build_downlink_config
 
-    try:
+            await hub.send_to_agent(agent_id, {"type": P.MSG_AGENT_CONFIG, "config": build_downlink_config()})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("向 Agent {} 下发配置失败，等待后续补发：{}", agent_id, exc)
+        await _resume_mirrors(hub, conn, serials)
+
         while True:
             msg = await receive_json()
             if not hub.is_current_agent_socket(agent_id, ws):
                 break
             try:
-                await _dispatch(hub, lock_store, agent_id, msg)
+                await _dispatch(hub, lock_store, agent_id, msg, conn=conn)
             except WebSocketDisconnect:
                 raise  # 连接真断 → 交外层收口
             except Exception as exc:  # noqa: BLE001
@@ -335,11 +313,18 @@ async def agent_ws(
                     "Agent 消息处理失败 type={} id={}（保持连接）：{}", mt, agent_id, exc
                 )
     except WebSocketDisconnect as exc:
-        log_disconnect(exc, agent_id, conn.last_sent_at)
+        log_disconnect(exc, agent_id, conn.last_sent_at if conn else None)
     except Exception as exc:  # noqa: BLE001
         logger.exception("Agent WS 异常 | id={} err={}", agent_id, exc)
     finally:
-        await _on_disconnect(hub, lock_store, agent_id, serials, ws=ws)
+        await _on_disconnect(hub, lock_store, agent_id, ws=ws)
+
+
+async def _resume_mirrors(hub: Hub, conn: AgentConn, serials: set[str]) -> None:
+    # Browsers can still be subscribed after the device has been re-admitted.
+    for serial in serials:
+        if hub.owns_device(conn, serial) and hub.subscriber_count(serial):
+            await hub.send_to_serial(serial, {"type": P.MSG_START_MIRROR, "serial": serial})
 
 
 # ---------------------------------------------------------------------------
@@ -350,7 +335,13 @@ async def _dispatch(
     lock_store: DeviceLockStore,
     agent_id: str,
     msg: Dict[str, Any],
+    *,
+    conn: AgentConn | None = None,
 ) -> None:
+    current = hub.agent_connection(agent_id)
+    if current is None or (conn is not None and conn is not current):
+        return
+    conn = current
     t = msg.get("type")
     hub.touch_agent(agent_id)
 
@@ -363,31 +354,18 @@ async def _dispatch(
         return
 
     if t == P.MSG_HELLO:
-        # rescan 检测到设备集合变化时会重发 hello（保持初次握手同样的 schema）。
-        # 这里做幂等的设备列表覆盖：和初次握手共用 _upsert_devices + hub.set_devices。
-        devices = msg.get("devices") or []
         hub.set_agent_capabilities(agent_id, msg.get("capabilities"))
-        devices = await filter_managed_devices_for_agent(agent_id, devices)
-        devices = await _filter_managed_vm_devices(agent_id, devices, host_id=hub.agent_host_id(agent_id))
-        serials = {str(d.get("serial")) for d in devices if d.get("serial")}
-        await hub.set_devices(agent_id, serials)
-        await _upsert_devices(agent_id, devices, hub)
+        serials = await _apply_device_snapshot(hub, conn, msg.get("devices") or [])
         logger.info("Agent rehello | id={} devices={}", agent_id, sorted(serials))
-        # 设备如果有浏览器订阅，agent rehello 后也补一次 start_mirror（兜底）
-        for sn in serials:
-            if hub.subscriber_count(sn) > 0:
-                await hub.send_to_serial(
-                    sn, {"type": P.MSG_START_MIRROR, "serial": sn}
-                )
+        await _resume_mirrors(hub, conn, serials)
         return
 
     if t == P.MSG_DEVICE_UPDATE:
-        serial = msg.get("serial")
+        serial = str(msg.get("serial") or "").strip()
         dev_status = msg.get("status", "online")
-        if serial and _current_managed_harmony_route(hub, agent_id, str(serial)):
-            await _update_device_status(str(serial), dev_status, agent_id)
+        if serial and await _update_device_status(hub, conn, serial, dev_status) and hub.owns_device(conn, serial):
             await hub.broadcast_to_serial(
-                str(serial), {"type": "device_update", "serial": serial, "status": dev_status}
+                serial, {"type": "device_update", "serial": serial, "status": dev_status}
             )
         return
 
@@ -469,7 +447,7 @@ async def _dispatch(
             P.MSG_VIDEO_INIT,
             P.MSG_VIDEO_SEGMENT,
         }
-        and not _current_managed_harmony_route(hub, agent_id, serial)
+        and not _accept_device_telemetry(hub, conn, serial)
     ):
         return
 
@@ -697,19 +675,15 @@ def _resolve_serial(hub: Hub, msg: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _current_managed_harmony_route(hub: Hub, agent_id: str, serial: str) -> bool:
-    """Ignore late device telemetry after a managed VM's route was removed.
-
-    Other platforms and ordinary Harmony serials keep their existing path.
-    Run log/step/done processing is deliberately outside this device-state
-    guard so a Run can still finish after its device disconnects.
-    """
+def _accept_device_telemetry(hub: Hub, conn: AgentConn, serial: str) -> bool:
+    if not hub.owns_device(conn, serial):
+        return False
     if serial.startswith("127.0.0.1:"):
         # A previous VM's physical-keyed telemetry may arrive after the port
         # has been reused.  Block it only when this very Agent currently owns
         # a managed Harmony identity at that HDC address.  A matching address
         # on another Agent does not affect this Agent's ordinary devices.
-        for identity in hub.serials_for_agent(agent_id):
+        for identity in conn.serials:
             if not identity.startswith("harmony-vm:"):
                 continue
             extra = hub.get_device_extra(identity)
@@ -720,15 +694,11 @@ def _current_managed_harmony_route(hub: Hub, agent_id: str, serial: str) -> bool
                 return False
         return True
     if not serial.startswith("harmony-vm:"):
-        extra = hub.get_device_extra(serial)
-        if extra.get("vm_instance_id") or serial.startswith("emulator-"):
-            return hub.agent_id_for_serial(serial) == agent_id
         return True
     vm_id = serial.removeprefix("harmony-vm:")
     extra = hub.get_device_extra(serial)
     return (
         bool(vm_id)
-        and hub.agent_id_for_serial(serial) == agent_id
         and str(extra.get("vm_instance_id") or "").strip() == vm_id
     )
 
@@ -779,12 +749,40 @@ async def _with_session(fn):
         return await fn(session)
 
 
+async def _apply_device_snapshot(hub: Hub, conn: AgentConn, devices: list[Dict[str, Any]]) -> set[str]:
+    """Commit one connection's admitted inventory, then publish its live routes."""
+    async with hub.device_inventory_lock:
+        agent_id = conn.agent_id
+        if hub.agent_connection(agent_id) is not conn:
+            return set()
+        devices = await filter_managed_devices_for_agent(agent_id, devices)
+        devices = await _filter_managed_vm_devices(agent_id, devices, host_id=conn.host_id)
+        reported = {serial: {**device, "serial": serial} for device in devices
+                    if (serial := _text_or_empty(device.get("serial")))}
+        identities = {}
+        for serial, device in reported.items():
+            extra = device.get("extra")
+            hardware = hardware_serial(extra.get("adb_hardware_serial")) if isinstance(extra, dict) else None
+            identities[serial] = (
+                "android:" + hardware
+                if device.get("platform") == "android" and hardware and not is_local_emulator(serial)
+                and (device.get("status") or "online") == "online"
+                else None
+            )
+        accepted = hub.admit_device_claims(conn, identities)
+        await _upsert_devices(agent_id, [reported[serial] for serial in accepted])
+        hub.publish_device_claims(conn, accepted)
+        for serial in accepted:
+            extra = reported[serial].get("extra")
+            hub.set_device_extra(serial, extra if isinstance(extra, dict) else None)
+        return set(accepted)
+
+
 async def _upsert_devices(
     agent_id: str,
     devices: List[Dict[str, Any]],
-    hub: Optional[Hub] = None,
 ) -> None:
-    """根据 hello / device_list 上报刷新该 agent 名下的设备列表。
+    """Persist only devices admitted to this Agent's snapshot.
 
     热拔插语义：
         - 出现在 ``devices`` 里的：upsert，status='online'
@@ -793,34 +791,17 @@ async def _upsert_devices(
     这样列表里只会显示当前真实接入的设备，拔掉的手机直接消失，无 offline 残留。
     Run 历史靠 ``Run.device_serial`` 字符串字段保留，不依赖 Device 行存在。
 
-    ``extra`` 字段（agent 侧对 DeviceInfo 的补充，如 unauthorized 的 reason）
-    不落库，走 hub 内存缓存，和设备同生命周期；hello 刷新就刷新，拔线就清除。
     """
-    store = getattr(hub, "vm_lock_store", None) if hub is not None else None
-    if store is not None:
-        from ai_phone.ai_connect.android import hardware_serial, is_local_emulator
-
-        for device in devices:
-            serial = str(device.get("serial") or "").strip()
-            if not serial or hub.agent_id_for_serial(serial) != agent_id:
-                continue
-            extra = device.get("extra")
-            identity = hardware_serial(extra.get("adb_hardware_serial")) if isinstance(extra, dict) else None
-            if (device.get("platform") == "android" and (device.get("status") or "online") == "online"
-                    and identity and not is_local_emulator(serial)):
-                store.set_device_identity(serial, "android:" + identity)
-            else:
-                store.clear_device_identity(serial)
-
     async def op(session: AsyncSession) -> None:
         now = datetime.now(timezone.utc)
-        present_serials: set[str] = set()
+        present_serials = {device["serial"] for device in devices}
+        rows = await session.scalars(select(Device).where(
+            (Device.agent_id == agent_id) | Device.serial.in_(present_serials),
+        ))
+        by_serial = {row.serial: row for row in rows}
         for d in devices:
-            serial = str(d.get("serial") or "").strip()
-            if not serial:
-                continue
-            present_serials.add(serial)
-            existing = await session.get(Device, serial)
+            serial = d["serial"]
+            existing = by_serial.get(serial)
             is_new = existing is None
             if existing is None:
                 existing = Device(serial=serial)
@@ -846,25 +827,18 @@ async def _upsert_devices(
                 existing.screen_height = screen_height
             existing.status = str(d.get("status") or "online")
             existing.last_seen_at = now
-            if hub is not None:
-                hub.set_device_extra(serial, d.get("extra") or {})
 
         # 删除本 agent 名下、本次未上报的设备（拔线 / 离线场景）
-        res = await session.execute(
-            select(Device).where(Device.agent_id == agent_id)
-        )
         stale = [
             dev.serial
-            for dev in res.scalars().all()
-            if dev.serial not in present_serials
+            for dev in by_serial.values()
+            if dev.agent_id == agent_id and dev.serial not in present_serials
         ]
         if stale:
             await session.execute(
                 delete(Device).where(Device.agent_id == agent_id, Device.serial.in_(stale))
             )
             logger.info("Agent {} 移除已拔出设备 {}", agent_id, stale)
-            if hub is not None:
-                hub.clear_device_extra({serial for serial in stale if hub.agent_id_for_serial(serial) is None})
 
         await session.commit()
 
@@ -883,25 +857,24 @@ def _positive_int(value: Any) -> int:
     return parsed if parsed > 0 else 0
 
 
-async def _update_device_status(serial: str, new_status: str, agent_id: str) -> None:
-    async def op(session: AsyncSession) -> None:
+async def _update_device_status(hub: Hub, conn: AgentConn, serial: str, new_status: str) -> bool:
+    async def op(session: AsyncSession) -> bool:
         dev = await session.get(Device, serial)
-        if dev is None:
-            return
+        if dev is None or dev.agent_id != conn.agent_id:
+            return False
         dev.status = new_status
-        dev.agent_id = agent_id
         dev.last_seen_at = datetime.now(timezone.utc)
         await session.commit()
+        return True
 
-    await _with_session(op)
+    async with hub.device_inventory_lock:
+        if not _accept_device_telemetry(hub, conn, serial):
+            return False
+        return await _with_session(op)
 
 
-async def _offline_devices(agent_id: str, serials: set[str]) -> None:
-    """Agent 断线时直接删掉它名下所有设备（热拔插语义）。
-
-    ``serials`` 参数其实可以忽略——以 agent_id 为准。保留参数签名是为了
-    调用点的兼容性。
-    """
+async def _offline_devices(agent_id: str) -> None:
+    """Delete this disconnected Agent's device rows under the inventory lock."""
     async def op(session: AsyncSession) -> None:
         res = await session.execute(
             delete(Device).where(Device.agent_id == agent_id)
@@ -1131,6 +1104,7 @@ async def _reap_one_orphan_run(hub: Hub, run_id: str) -> None:
         return True
 
     if not await _with_session(_still_orphan):
+        await hub.unbind_run(run_id)
         return
 
     # 合成一条"agent 上报执行中断"的终态消息，复用既有 _finalize_run + scheduler
@@ -1160,13 +1134,12 @@ async def _on_disconnect(
     hub: Hub,
     lock_store: DeviceLockStore,
     agent_id: str,
-    serials: set[str],
     ws: Optional[WebSocket] = None,
 ) -> None:
     # Distributed Agent Brain：Run 在 Agent 本地执行，Server 侧不持有进程内 runner，
     # 断线只做设备下线 + 路由清理；其名下"孤儿 Run"的判死交给下方带宽限期的回收旁路。
     conn = await hub.unregister_agent(agent_id, ws=ws)
-    if conn is None and hub.has_agent(agent_id):
+    if conn is None:
         # 连接身份校验拦下：当前登记的是同 id 的"更新连接"（同进程网络抖动已重连），
         # 这条只是被替换的旧连接。新连接还活着、持有设备与在跑的 Run —— 整个下线 +
         # 孤儿回收一律跳过，避免误删新连接的设备、误杀仍在本地执行的 Run。
@@ -1177,16 +1150,17 @@ async def _on_disconnect(
     agent_disconnected(hub, agent_id)
     # unregister_agent 只清反查表，conn.run_ids 仍保留断连瞬间这台 Agent 在飞的 Run，
     # 拿来交给宽限回收（精确到本连接，不会误伤别的 Agent）。
-    in_flight_runs = set(conn.run_ids) if conn is not None else set()
+    in_flight_runs = set(conn.run_ids)
     # Publish transport loss before any DB await so capability streams do not
     # wait behind device/VM offline persistence. The stale-socket guard above
     # still protects a newer connection with the same Agent ID.
     get_capability_waiter().discard_agent(agent_id)
     get_harmony_capability_waiter().discard_agent(agent_id)
     get_ios_sim_capability_waiter().discard_agent(agent_id)
-    detached = conn.serials if conn is not None else serials
-    hub.clear_device_extra({serial for serial in detached if hub.agent_id_for_serial(serial) is None})
-    await _offline_devices(agent_id, serials or (conn.serials if conn else set()))
+    async with hub.device_inventory_lock:
+        if hub.has_agent(agent_id):
+            return
+        await _offline_devices(agent_id)
     try:
         count = await mark_agent_vms_unavailable(agent_id, hub=hub)
         if count:

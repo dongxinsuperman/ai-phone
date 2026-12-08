@@ -6,7 +6,7 @@ import json
 import secrets
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from urllib.parse import quote
 
@@ -84,10 +84,24 @@ class Lease:
     screen: unified.Screen | None = None
     native_revision: int = 0
     wda_session: ios_wda.Session | None = None
+    agent_generation: object | None = None
+    android_identity: tuple[str, str] | None = None
+    needs_observation: bool = False
+    return_task: asyncio.Task[None] | None = None
 
     def invalidate_screen(self) -> None:
         self.native_revision += 1
         self.screen = None
+
+
+def _android_lease_identity(serial, extra) -> tuple[str, str] | None:
+    if instance := extra.get("vm_instance_id"):
+        return "vm", instance
+    if hardware := hardware_serial(extra.get("adb_hardware_serial")):
+        return "hardware", hardware
+    if not is_network_adb(serial) and not is_local_emulator(serial):
+        return "usb", serial
+    return None
 
 
 class DirectAccess:
@@ -123,15 +137,61 @@ class DirectAccess:
         if lease.closing or not lock or lock.token != lease.lock_token or time.monotonic() >= lease.expires:
             raise HTTPException(410, "本次设备占用已结束")
 
+    def return_lease(self, lease, store, *, ident: str | None = None) -> asyncio.Task[None]:
+        if lease.return_task is None:
+            lease.closing = True
+            if lease.running:
+                lease.running.cancel()
+            tunnels = tuple(lease.tunnels)
+            for tunnel in tunnels:
+                tunnel.stop.set()
+            ident = ident or lease.connection_info.get("session_id")
+            lease.return_task = asyncio.create_task(self._finish_return(ident, lease, store, tunnels))
+        return lease.return_task
+
+    async def _finish_return(self, ident, lease, store, tunnels):
+        await asyncio.gather(*(tunnel.closed.wait() for tunnel in tunnels))
+        async with lease.gate:
+            lease.wda_session = None
+            try:
+                await store.release(lease.serial, lease.lock_token)
+            except BadToken:
+                pass  # Another user already holds the device.
+            if self.leases.get(ident) is lease:
+                self.leases.pop(ident)
+
+    def _resume(self, lease, conn):
+        if lease.agent_generation is not None and lease.agent_generation is not conn.generation:
+            lease.unified_target = replace(lease.unified_target, agent_id=conn.agent_id)
+            lease.invalidate_screen()
+            lease.needs_observation = any(action in unified.READS for action in lease.unified_target.action_types)
+        lease.agent_generation = conn.generation
+
     def check_device(self, lease, store, hub):
         self.check_lease(lease, store)
         if lease.unified_target.platform != "android":
             raise HTTPException(409, "该设备未提供 Android ADB 原生通道")
         agent = hub.agent_id_for_serial(lease.serial)
-        current = hub.agent_native_channel(agent)
-        if (not agent or hub.agent_host_id(agent) != lease.host_id or current is None
-                or current.devices.get(lease.serial) != lease.transport):
+        if not agent:
+            raise HTTPException(503, "领到的设备暂不可用，Agent 已离线")
+        conn = hub.agent_connection(agent)
+        if conn.host_id != lease.host_id:
+            raise HTTPException(409, "原设备宿主已变化，请重新领取")
+        current = conn.native_channel
+        transport = current.devices.get(lease.serial) if current else None
+        if transport is None:
             raise HTTPException(503, "原设备的 ADB 通道暂不可用，占用有效期间可以重连")
+        identity = _android_lease_identity(lease.serial, hub.get_device_extra(lease.serial))
+        original = lease.android_identity
+        if transport != lease.transport or (original and identity and original[0] == identity[0]
+                                            and original != identity):
+            self.return_lease(lease, store)
+            raise HTTPException(409, "设备身份或 ADB 连接已变化，正在归还本次占用，请重新领取")
+        if original and original != identity:
+            raise HTTPException(503, "暂时无法确认本次领取的 Android 设备身份")
+        if lease.unified_target.agent_id != agent and (not original or original != identity):
+            raise HTTPException(503, "无法确认 Android 设备可恢复原占用，请归还后重新领取")
+        self._resume(lease, conn)
         return current
 
     def check_wda_device(self, lease, store, hub):
@@ -146,6 +206,7 @@ class DirectAccess:
         if (not agent or hub.agent_host_id(agent) != lease.host_id or current is None
                 or current.wda_transport(lease.serial, simulator=bool(instance)) != lease.transport):
             raise HTTPException(503, "原设备的 WDA 通道暂不可用")
+        self._resume(lease, hub.agent_connection(agent))
         return current
 
     def check_hdc_device(self, lease, store, hub):
@@ -159,15 +220,19 @@ class DirectAccess:
         if (not agent or hub.agent_host_id(agent) != lease.host_id or current is None
                 or instance != target.instance_id or current.hdc_devices.get(lease.serial) != lease.transport):
             raise HTTPException(503, "原设备的 HDC 通道暂不可用")
+        self._resume(lease, hub.agent_connection(agent))
         return current
 
+    def check_operation_target(self, lease, store, hub):
+        platform = lease.unified_target.platform
+        if platform == "ios":
+            return self.check_wda_device(lease, store, hub)
+        if platform == "harmony":
+            return self.check_hdc_device(lease, store, hub)
+        return self.check_device(lease, store, hub)
+
     async def renew_activity(self, lease, store, hub):
-        if lease.unified_target.platform == "harmony":
-            self.check_hdc_device(lease, store, hub)
-        elif lease.unified_target.platform == "ios":
-            self.check_wda_device(lease, store, hub)
-        else:
-            self.check_device(lease, store, hub)
+        self.check_operation_target(lease, store, hub)
         await self.renew(lease, store)
 
     async def activity(self, lease, store, hub):
@@ -181,6 +246,21 @@ class DirectAccess:
         except (BadToken, LockNotFound):
             raise HTTPException(410, "本次设备占用已结束") from None
         lease.expires = lock.last_heartbeat_at + lock.ttl_seconds
+
+    async def settle_replaced_android_lease(self, serial, store, hub):
+        # A new claim can be the first request after port reuse. Retire only a
+        # confirmed invalid lease, and keep its normal teardown and token guard.
+        lock = store.peek_serial(serial)
+        if lock is None or not lock.holder.startswith("ai-direct-"):
+            return
+        lease = self.leases.get(lock.holder.removeprefix("ai-direct-"))
+        if lease is None or lease.lock_token != lock.token or lease.unified_target.platform != "android":
+            return
+        try:
+            self.check_device(lease, store, hub)
+        except HTTPException:
+            if lease.return_task:
+                await asyncio.shield(lease.return_task)
 
 
 def state(app):
@@ -439,8 +519,13 @@ async def claim(body: Claim, request: Request, response: Response, session: Asyn
     agent = device_agent(dev, hub)
     if not owner or not agent:
         raise HTTPException(409, "此设备的原生直连尚未就绪")
+    conn = hub.agent_connection(agent)
+    extra = hub.get_device_extra(dev.serial)
+    identity = _android_lease_identity(dev.serial, extra) if dev.platform == "android" else None
     now = time.monotonic()
     direct.leases = {k: v for k, v in direct.leases.items() if v.expires > now or v.running or v.tunnels}
+    if dev.platform == "android":
+        await direct.settle_replaced_android_lease(dev.serial, store, hub)
     ident = secrets.token_urlsafe(18)
     try:
         lock = await store.acquire(dev.serial, "ai-direct-" + ident, "session", ttl_seconds=LEASE_SECONDS)
@@ -448,6 +533,11 @@ async def claim(body: Claim, request: Request, response: Response, session: Asyn
         raise HTTPException(409, "设备正在使用中") from exc
     try:
         target = await bind_channels(dev, owner, agent, hub)
+        if not hub.owns_device(conn, dev.serial) or (
+            dev.platform == "android"
+            and _android_lease_identity(dev.serial, hub.get_device_extra(dev.serial)) != identity
+        ):
+            raise HTTPException(409, "设备连接已变化，请重新查询设备")
         if store.peek(dev.serial) is not lock:
             raise HTTPException(409, "设备占用已失效，请重新领取")
     except BaseException:
@@ -455,7 +545,8 @@ async def claim(body: Claim, request: Request, response: Response, session: Asyn
             await store.release(dev.serial, lock.token)
         raise
     lease = Lease(dev.serial, owner[0], target.transport, lock.token, lock.last_heartbeat_at + LEASE_SECONDS,
-                  unified_target=target, connection_info=session_channels(ident, target))
+                  unified_target=target, connection_info=session_channels(ident, target),
+                  agent_generation=conn.generation, android_identity=identity)
     direct.leases[ident] = lease
     path = f"{BASE}/sessions/{ident}"
     response.headers.update(NO_CACHE)
@@ -615,11 +706,14 @@ async def unified_screen(ident: str, request: Request, store: DeviceLockStore = 
         direct.check_lease(lease, store)
         if not lease.unified_target or "screenshot" not in lease.unified_target.action_types:
             raise HTTPException(409, "本次占用未提供统一操作")
+        direct.check_operation_target(lease, store, hub)
         await direct.renew(lease, store)
         if "observe" in lease.unified_target.action_types:
             lease.screen = None
         result = await unified.screenshot(hub, lease)
         direct.check_lease(lease, store)
+        if "observe" not in lease.unified_target.action_types:
+            lease.needs_observation = False
         return result
 
 
@@ -632,6 +726,9 @@ async def unified_tap(ident: str, body: unified.Tap, request: Request, store: De
         direct.check_lease(lease, store)
         if not lease.unified_target or "tap" not in lease.unified_target.action_types:
             raise HTTPException(409, "本次占用未提供统一操作")
+        direct.check_operation_target(lease, store, hub)
+        if lease.needs_observation:
+            raise HTTPException(409, "设备已重连，请先获取当前画面")
         screen = unified.tap_screen(lease, body)
         await direct.renew(lease, store)
         try:
@@ -647,10 +744,7 @@ def check_observation(direct, lease, store, hub):
     direct.check_lease(lease, store)
     if not lease.unified_target or "observe" not in lease.unified_target.action_types:
         raise HTTPException(409, "本次领取未提供画面观察与操作")
-    if lease.unified_target.platform == "ios":
-        direct.check_wda_device(lease, store, hub)
-    elif lease.unified_target.platform == "harmony":
-        direct.check_hdc_device(lease, store, hub)
+    direct.check_operation_target(lease, store, hub)
 
 
 async def session_frame(direct, lease, store, hub, *, expected_text: str | None = None):
@@ -660,6 +754,7 @@ async def session_frame(direct, lease, store, hub, *, expected_text: str | None 
     if lease.native_revision != revision:
         lease.screen = None
         raise HTTPException(409, "取帧期间有原生操作可能改变画面，请重新观察当前页")
+    lease.needs_observation = False
     return {**frame, **lease.connection_info}
 
 
@@ -707,6 +802,8 @@ async def act(ident: str, body: android_actions.Action, request: Request, respon
             raise HTTPException(422, "本次设备绑定未提供这一操作")
         if body.expected_text and lease.unified_target.platform != "android":
             raise HTTPException(422, "预期文字目前仅支持 Android")
+        if lease.needs_observation:
+            raise HTTPException(409, "设备已重连，请用 observe 获取当前画面")
         previous = lease.screen
         params = android_actions.parameters(body, previous, lease.unified_target.platform)
         await direct.renew(lease, store)
@@ -739,21 +836,7 @@ router.include_router(frame_router)
 async def release(ident: str, request: Request, store: DeviceLockStore = LockStoreDep):
     direct = state(request.app)
     lease = direct.lookup(ident, request)
-    if not lease.closing:
-        lease.closing = True
-        if lease.running:
-            lease.running.cancel()
-    tunnels = list(lease.tunnels)
-    for tunnel in tunnels:
-        tunnel.stop.set()
-    await asyncio.gather(*(t.closed.wait() for t in tunnels))
-    async with lease.gate:
-        lease.wda_session = None
-        try:
-            await store.release(lease.serial, lease.lock_token)
-        except BadToken:
-            pass  # A different owner already holds the canonical lock.
-        direct.leases.pop(ident, None)
+    await asyncio.shield(direct.return_lease(lease, store, ident=ident))
     return Response(status_code=204, headers=NO_CACHE)
 
 

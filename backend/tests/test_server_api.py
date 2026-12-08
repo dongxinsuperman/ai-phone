@@ -221,7 +221,6 @@ async def test_upsert_devices_preserves_metadata_when_keepalive_snapshot_is_spar
                 "status": "online",
             }
         ],
-        Hub(),
     )
 
     async with get_session_factory()() as verify:

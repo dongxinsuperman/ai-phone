@@ -55,6 +55,7 @@ class Pending:
     platform: str
     binding: str | None
     action: str
+    generation: object
 
 
 _pending: dict[str, Pending] = {}
@@ -124,7 +125,8 @@ def agent_for_device(dev, hub: Hub) -> str | None:
 
 
 async def request(hub: Hub, agent_id: str, serial: str, action: str, *,
-                  platform: str = "android", binding: str | None = None, instance_id: str | None = None, **params) -> dict:
+                  platform: str = "android", binding: str | None = None, instance_id: str | None = None,
+                  generation: object | None = None, **params) -> dict:
     physical_ios = platform == "ios" and "transport" in params
     simulator = platform != "android" and not physical_ios and not (platform == "harmony" and instance_id is None)
     if physical_ios:
@@ -133,7 +135,9 @@ async def request(hub: Hub, agent_id: str, serial: str, action: str, *,
         capability, message = P.CAP_MOBILE_SIMULATOR_OPERATIONS, P.MSG_MOBILE_SIMULATOR_OPERATION
     else:
         capability, message = P.CAP_UNIFIED_OPERATIONS, P.MSG_UNIFIED_OPERATION
-    if hub.agent_id_for_serial(serial) != agent_id or not hub.agent_supports(agent_id, capability):
+    conn = hub.agent_connection(agent_id)
+    if (conn is None or not hub.owns_device(conn, serial) or not hub.agent_supports(agent_id, capability)
+            or (generation is not None and conn.generation is not generation)):
         raise HTTPException(503, "领到的设备暂不可用")
     if simulator:
         extra = hub.get_device_extra(serial)
@@ -148,13 +152,15 @@ async def request(hub: Hub, agent_id: str, serial: str, action: str, *,
     ident = secrets.token_hex(16)
     loop = asyncio.get_running_loop()
     future = loop.create_future()
-    _pending[ident] = Pending(hub, agent_id, serial, future, platform, binding, action)
+    _pending[ident] = Pending(hub, agent_id, serial, future, platform, binding, action, conn.generation)
     timeout = MOBILE_OBSERVE_TIMEOUT if platform != "android" and action == "observe" else COMMAND_TIMEOUT
     expires_at = loop.time() + timeout
     legacy_deadline = time.time() + timeout
 
     def payload():
         # The shared Agent send lock may be busy. Stamp the budget only when the frame can be sent.
+        if not hub.owns_device(conn, serial):
+            raise RuntimeError("设备归属已变化")
         remaining = min(timeout, expires_at - loop.time())
         if remaining <= 0:
             raise TimeoutError
@@ -177,6 +183,8 @@ async def request(hub: Hub, agent_id: str, serial: str, action: str, *,
         _pending.pop(ident, None)
     if not result.get("ok"):
         raise HTTPException(result.get("status", 502), result.get("error") or "设备操作失败")
+    if action in READS and not hub.owns_device(conn, serial):
+        raise HTTPException(503, _transport_error(action))
     if simulator:
         latest = hub.get_device_extra(serial)
         if hub.agent_id_for_serial(serial) != agent_id or simulator_instance(serial, platform, latest) != instance_id:
@@ -189,8 +197,9 @@ async def request(hub: Hub, agent_id: str, serial: str, action: str, *,
 
 def resolve(hub: Hub, agent_id: str, message: dict) -> None:
     pending = _pending.get(str(message.get("request_id") or ""))
+    conn = hub.agent_connection(agent_id)
     if (not pending or pending.hub is not hub or pending.agent_id != agent_id or pending.future.done()
-            or pending.serial != message.get("serial")):
+            or pending.serial != message.get("serial") or conn is None or conn.generation is not pending.generation):
         return
     if pending.platform != "android" and (message.get("platform") != pending.platform
             or (pending.binding is not None and message.get("binding") != pending.binding)):
@@ -234,7 +243,8 @@ async def operate(hub: Hub, lease, action: str, **params) -> dict:
             params["transport"] = target.transport
     pending = asyncio.create_task(request(
         hub, target.agent_id, lease.serial, action, platform=target.platform,
-        binding=target.binding, instance_id=target.instance_id, **params,
+        binding=target.binding, instance_id=target.instance_id, generation=getattr(lease, "agent_generation", None),
+        **params,
     ))
     try:
         return await asyncio.shield(pending)

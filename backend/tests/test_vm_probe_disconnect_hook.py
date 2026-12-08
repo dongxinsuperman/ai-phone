@@ -52,7 +52,7 @@ async def test_disconnect_notifies_all_probe_streams_before_db_and_keeps_replace
             await asyncio.wait_for(old_socket.messages.get(), 0.2)
         if replaced_socket:
             await hub.register_agent("agent", "New", "test", FakeSocket())
-        disconnect = asyncio.create_task(module._on_disconnect(hub, DeviceLockStore(), "agent", set(), ws=old_socket))
+        disconnect = asyncio.create_task(module._on_disconnect(hub, DeviceLockStore(), "agent", ws=old_socket))
         if replaced_socket:
             await asyncio.wait_for(disconnect, 0.2)
             assert not database_entered.is_set()

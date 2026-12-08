@@ -346,6 +346,12 @@ hdc list targets -v
 
 ### 9.1 Android
 
+Agent 默认收录 USB 真机、本机模拟器和本机回环 ADB 连接，并排除 AI Phone 直连代理。
+托管局域网 ADB 或无线调试设备的宿主，在本机 `.env.local` 设置
+`AI_PHONE_ANDROID_IGNORE_NETWORK_ADB=false` 后重启 Agent 即可自动收录这批设备。
+升级时检查已有的 `.env`、`.env.local` 和启动环境。如果以前复制了值为 `false` 的模板，
+仅负责 USB 和本机模拟器的宿主应把实际生效值改为 `true`。
+
 手机侧：
 
 1. 打开开发者选项。

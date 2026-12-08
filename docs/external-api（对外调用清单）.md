@@ -136,6 +136,8 @@ InstallationProxy 或 iOS Simulator `simctl` 通道。Android/Harmony 真机与�
 
 原生通道就绪的设备可领取。Android 支持 USB 真机、本机模拟器和能够确认设备身份的网络 ADB，iOS 使用 WDA，鸿蒙使用 HDC。Agent 支持辅助操作时，领取回包同时交付辅助入口。原生和辅助入口共用同一个占用 ID，指向同一台设备。
 
+局域网和无线 ADB 由托管设备的 Agent 在本机设置 `AI_PHONE_ANDROID_IGNORE_NETWORK_ADB=false` 后开放。Android 直连在同一宿主、设备和传输恢复后可继续使用已有占用。恢复后先 `observe` 获取新画面，再执行操作。确认设备或 ADB 传输已变化时，本次占用会结束，需要重新领取。
+
 1. 用 `GET /api/ai-connect/devices` 查询原生通道就绪的设备。`device_kind` 为 `physical` 表示真机，为 `virtual` 表示模拟器。选定 `available` 的设备后，向 `POST /api/ai-connect/sessions` 提交 `{"serial":"选中设备的 serial"}`。查询和领取均无需预先配置 token。
 2. 领取成功返回 `201`。保存完整领取结果，其中有 `session_id`、`token`、`native`、`api`、`action_types` 和 `release`。接口地址相对于实例地址。领取核对设备的原生连接与设备锁。`api` 为空时直接使用 `native`。
 3. Android 按 `native.client` 下载连接器，运行 `python3 adb-connect.pyz "<实例地址>" lease.json`，保持进程运行，并按输出的 `adb_serial` 使用 ADB。iOS 和鸿蒙分别使用下方的 WDA 和 HDC 原生入口。完成原生操作后先重新观察，再使用新帧里的编号。

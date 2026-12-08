@@ -60,9 +60,11 @@ def _make_scheduler(
     return sched, lock_store, hub, dispatch
 
 
-def _mark_ready(hub: Hub, serial: str, agent_id: str) -> None:
+async def _mark_ready(hub: Hub, serial: str, agent_id: str) -> None:
     """把一台设备标成『有 agent + readiness.ready』，让 _pick_device 认它可用。"""
-    hub._serial_to_agent[serial] = agent_id  # noqa: SLF001  # 测试直接注入路由
+    if not hub.has_agent(agent_id):
+        await hub.register_agent(agent_id, agent_id, "test", object())
+    await hub.attach_device(agent_id, serial)
     hub.set_device_readiness(serial, {"ready": True, "platform": "android"})
 
 
@@ -119,8 +121,8 @@ async def test_head_of_line_blocked_item_does_not_stall_followers(_test_engine):
     await _seed_item(factory, item_id="B", submission_id="sub1", pool=["aFree"])
 
     sched, lock_store, hub, dispatch = _make_scheduler(factory)
-    _mark_ready(hub, "S_BUSY", "agent1")
-    _mark_ready(hub, "S_FREE", "agent1")
+    await _mark_ready(hub, "S_BUSY", "agent1")
+    await _mark_ready(hub, "S_FREE", "agent1")
     # S_BUSY 被占用
     await lock_store.acquire(
         "S_BUSY", holder="someone", holder_type="auto", ttl_seconds=600, meta={}
@@ -159,8 +161,8 @@ async def test_device_released_mid_pass_waits_for_next_head_scan(_test_engine):
     await _seed_item(factory, item_id="B", submission_id="subB", pool=["aTarget"])
 
     sched, lock_store, hub, dispatch = _make_scheduler(factory)
-    _mark_ready(hub, "S_TARGET", "agent1")
-    _mark_ready(hub, "S_OTHER", "agent1")
+    await _mark_ready(hub, "S_TARGET", "agent1")
+    await _mark_ready(hub, "S_OTHER", "agent1")
     target_lock = await lock_store.acquire(
         "S_TARGET", holder="running-A", holder_type="auto", ttl_seconds=600, meta={}
     )
@@ -203,7 +205,7 @@ async def test_no_available_device_short_circuits_without_dispatch(_test_engine)
     await _seed_item(factory, item_id="B", submission_id="sub1")
 
     sched, lock_store, hub, dispatch = _make_scheduler(factory)
-    _mark_ready(hub, "S1", "agent1")
+    await _mark_ready(hub, "S1", "agent1")
     # 唯一设备被占用 → 无可用设备
     await lock_store.acquire(
         "S1", holder="someone", holder_type="auto", ttl_seconds=600, meta={}
@@ -230,7 +232,7 @@ async def test_unpooled_item_takes_any_free_device(_test_engine):
     await _seed_item(factory, item_id="A", submission_id="sub1")
 
     sched, lock_store, hub, dispatch = _make_scheduler(factory)
-    _mark_ready(hub, "S1", "agent1")
+    await _mark_ready(hub, "S1", "agent1")
     sched._queues["android"] = ["A"]
 
     await sched._drain_once()
@@ -262,7 +264,7 @@ async def test_dispatch_merges_batch_and_item_function_map_context(_test_engine)
         await s.commit()
 
     sched, _lock_store, hub, dispatch = _make_scheduler(factory)
-    _mark_ready(hub, "S1", "agent1")
+    await _mark_ready(hub, "S1", "agent1")
     sched._queues["android"] = ["A"]
 
     await sched._drain_once()
@@ -300,7 +302,7 @@ async def test_non_queued_item_is_dropped_from_queue(_test_engine):
         await s.commit()
 
     sched, lock_store, hub, dispatch = _make_scheduler(factory)
-    _mark_ready(hub, "S1", "agent1")
+    await _mark_ready(hub, "S1", "agent1")
     sched._queues["android"] = ["A", "B"]
 
     await sched._drain_once()
@@ -331,8 +333,8 @@ async def test_dispatch_failed_item_not_retried_in_same_pass(_test_engine):
 
     # S_FAIL 的 dispatch 永远失败（模拟发 Agent 失败）
     sched, lock_store, hub, dispatch = _make_scheduler(factory, fail_serials={"S_FAIL"})
-    _mark_ready(hub, "S_FAIL", "agent1")
-    _mark_ready(hub, "S_OK", "agent1")
+    await _mark_ready(hub, "S_FAIL", "agent1")
+    await _mark_ready(hub, "S_OK", "agent1")
     sched._queues["android"] = ["F", "G"]
 
     await sched._drain_once()
@@ -363,7 +365,7 @@ async def test_ios_item_dispatches_to_simulator(_test_engine):
     await _seed_item(factory, item_id="A", submission_id="sub1", platform="ios")
 
     sched, lock_store, hub, dispatch = _make_scheduler(factory)
-    _mark_ready(hub, "SIM-UDID", "agent1")
+    await _mark_ready(hub, "SIM-UDID", "agent1")
     sched._queues["ios"] = ["A"]
 
     assert await sched._has_available_device("ios") is True
@@ -381,7 +383,7 @@ async def test_ios_item_can_still_take_real_device(_test_engine):
     await _seed_item(factory, item_id="A", submission_id="sub1", platform="ios")
 
     sched, lock_store, hub, dispatch = _make_scheduler(factory)
-    _mark_ready(hub, "REAL-IPHONE", "agent1")
+    await _mark_ready(hub, "REAL-IPHONE", "agent1")
     sched._queues["ios"] = ["A"]
 
     await sched._drain_once()
@@ -400,8 +402,8 @@ async def test_alias_pool_can_pin_to_real_device_only(_test_engine):
     )
 
     sched, lock_store, hub, dispatch = _make_scheduler(factory)
-    _mark_ready(hub, "REAL-IPHONE", "agent1")
-    _mark_ready(hub, "SIM-UDID", "agent1")
+    await _mark_ready(hub, "REAL-IPHONE", "agent1")
+    await _mark_ready(hub, "SIM-UDID", "agent1")
     sched._queues["ios"] = ["A"]
 
     await sched._drain_once()
@@ -416,7 +418,7 @@ async def test_simulator_does_not_leak_into_android_pool(_test_engine):
     await _seed_item(factory, item_id="A", submission_id="sub1", platform="android")
 
     sched, lock_store, hub, dispatch = _make_scheduler(factory)
-    _mark_ready(hub, "SIM-UDID", "agent1")
+    await _mark_ready(hub, "SIM-UDID", "agent1")
     sched._queues["android"] = ["A"]
 
     assert await sched._has_available_device("android") is False
@@ -459,7 +461,7 @@ async def test_unready_simulator_is_not_picked(_test_engine):
     await _seed_item(factory, item_id="A", submission_id="sub1", platform="ios")
 
     sched, lock_store, hub, dispatch = _make_scheduler(factory)
-    hub._serial_to_agent["SIM-UDID"] = "agent1"  # noqa: SLF001
+    await _mark_ready(hub, "SIM-UDID", "agent1")
     hub.set_device_readiness("SIM-UDID", {"ready": False, "platform": "ios_sim"})
     sched._queues["ios"] = ["A"]
 

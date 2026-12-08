@@ -30,7 +30,7 @@ from ai_phone.server.harmony_vm.service import (
 from ai_phone.server.hub import Hub
 from ai_phone.server.models import Device, DeviceAlias, Run
 from ai_phone.server.vm_lifecycle import begin_operation
-from ai_phone.server.ws.agent_ws import _dispatch, _upsert_devices
+from ai_phone.server.ws.agent_ws import _apply_device_snapshot, _dispatch
 from ai_phone.shared.harmony_identity import harmony_udid_from_uuid
 from ai_phone.shared import protocol as P
 
@@ -136,11 +136,8 @@ def _report(vm_id: str, token: str, *, reason: str) -> dict:
     }
 
 
-async def _agent_reports(hub: Hub, devices: list[dict]) -> list[dict]:
-    accepted = await filter_managed_devices_for_agent(AGENT_ID, devices)
-    await hub.set_devices(AGENT_ID, {d["serial"] for d in accepted})
-    await _upsert_devices(AGENT_ID, accepted, hub)
-    return accepted
+async def _agent_reports(hub: Hub, devices: list[dict]) -> set[str]:
+    return await _apply_device_snapshot(hub, hub.agent_connection(AGENT_ID), devices)
 
 
 async def test_deleted_vm_and_new_vm_reusing_10007_keep_all_identities_apart(
@@ -160,7 +157,7 @@ async def test_deleted_vm_and_new_vm_reusing_10007_keep_all_identities_apart(
     vm_a = await _create_vm(client, "别名A")
     identity_a = placeholder_serial(vm_a)
     token_a = await _start_on_10007(session, vm_a)
-    assert (await _agent_reports(hub, [_report(vm_a, token_a, reason="A-only")]))[0]["serial"] == identity_a
+    assert await _agent_reports(hub, [_report(vm_a, token_a, reason="A-only")]) == {identity_a}
     hub.set_device_readiness(identity_a, {"ready": True, "platform": "harmony"})
     lock_a = await app.state.lock_store.acquire(identity_a, "A-run", "auto")
     old_run = Run(device_serial=identity_a, goal="A 的历史运行", status="success")
@@ -222,8 +219,8 @@ async def test_deleted_vm_and_new_vm_reusing_10007_keep_all_identities_apart(
     token_b = await _start_on_10007(session, vm_b)
     assert token_b != token_a
     accepted = await _agent_reports(hub, [_report(vm_b, token_b, reason="B-only")])
-    assert [d["serial"] for d in accepted] == [identity_b]
-    assert "lease_token" not in accepted[0]["extra"]
+    assert accepted == {identity_b}
+    assert "lease_token" not in hub.get_device_extra(identity_b)
 
     session.expire_all()
     assert await session.get(Device, identity_a) is None
@@ -332,7 +329,8 @@ async def test_only_managed_harmony_vm_uses_vm_identity(session, app):
         {"serial": "HDC-REAL-001", "platform": "harmony", "extra": {}},
     ]
     assert await filter_managed_devices_for_agent("other-agent", devices) == devices
-    await _upsert_devices("other-agent", devices, hub)
+    conn = await hub.register_agent("other-agent", "Other", "test", object())
+    await _apply_device_snapshot(hub, conn, devices)
     for device in devices:
         row = await session.get(Device, device["serial"])
         assert row is not None and row.platform == device["platform"]

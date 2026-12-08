@@ -101,7 +101,7 @@ class RunDispatchService:
         if snapshot:
             payload["cache_snapshot"] = snapshot
 
-        await self._hub.bind_run(run_id, agent_id)
+        await self._hub.bind_run(run_id, agent_id, serial=serial)
         dispatched = await self._hub.send_to_agent(
             agent_id,
             payload,

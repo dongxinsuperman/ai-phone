@@ -35,6 +35,16 @@ HarmonyOS firmware flashing have yet to be fully verified.
 
 ## Unreleased
 
+### Android 设备发现与归属 / Android device discovery and ownership
+
+- Android Agent 默认只收录 USB、本机模拟器和本机回环 ADB。托管局域网或无线 ADB 设备的
+  宿主需在本机显式设置 `AI_PHONE_ANDROID_IGNORE_NETWORK_ADB=false`。升级时检查已有 `.env`
+  和启动环境中的显式配置。
+- Server 保护当前设备归属和有效占用。Android 直连恢复原设备通道后需重新取帧，设备或传输
+  变化时按归还流程结束本次占用。
+- Android Agents now default to USB, local emulators, and loopback ADB. Set
+  `AI_PHONE_ANDROID_IGNORE_NETWORK_ADB=false` on the host managing network ADB devices.
+
 ### 精简终局断言提示词并增强输出解析健壮性 / Streamline final-verification prompts and harden verdict parsing
 
 - 将普通执行、独立长程救援及 V1/V2/V3 缓存终局验收的裁决原则集中在共享

@@ -65,8 +65,8 @@ class Settings(BaseSettings):
         description="Agent 展示名，未设则取 hostname",
     )
     android_ignore_network_adb: bool = Field(
-        default=False,
-        description="Agent 的 Android 设备只收录 USB 真机和本机模拟器。env: AI_PHONE_ANDROID_IGNORE_NETWORK_ADB",
+        default=True,
+        description="Agent 默认排除远程网络 ADB；托管网络设备的宿主可显式设为 false。env: AI_PHONE_ANDROID_IGNORE_NETWORK_ADB",
     )
 
     # ── Android 虚拟机（Emulator）行为参数 ──

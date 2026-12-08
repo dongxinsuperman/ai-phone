@@ -1,6 +1,5 @@
 """V3 platform sharing, mixed-version safety, and generation-bound invalidation."""
 from copy import deepcopy
-from datetime import datetime, timezone
 import asyncio
 
 import pytest
@@ -215,9 +214,8 @@ async def test_binding_is_attempt_scoped_and_persisted_in_existing_logs(sf):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attempt", [2, 3])
 async def test_agent_suspect_message_targets_retry_binding_and_preserves_newer_cache(sf, attempt):
-    from types import SimpleNamespace
-
     from ai_phone.agent.trajectory_cache.orchestrate import _mark_suspect
+    from ai_phone.server.hub import Hub
     from ai_phone.server.ws.agent_ws import _dispatch
 
     key = await store_trajectory_cache_archive(sf, archive=archive(source="first-generation"))
@@ -225,7 +223,8 @@ async def test_agent_suspect_message_targets_retry_binding_and_preserves_newer_c
     await store_trajectory_cache_archive(sf, archive=archive(source="retry-generation"))
     await bind(sf, attempt=attempt)
     messages = []
-    hub = SimpleNamespace(touch_agent=lambda agent_id: None)
+    hub = Hub()
+    await hub.register_agent("unit-agent", "test", "test", object())
 
     class Bridge:
         async def send_cache_suspect(self, payload):

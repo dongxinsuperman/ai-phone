@@ -279,6 +279,11 @@ async def uninstall_app(
             },
         )
 
+    if hub.agent_id_for_serial(serial) is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"code": "AGENT_UNAVAILABLE", "message": "设备所属 Agent 不在线"},
+        )
     readiness = (hub.get_device_extra(serial) or {}).get("readiness") or {}
     if not readiness.get("ready"):
         raise HTTPException(
@@ -287,11 +292,6 @@ async def uninstall_app(
                 "code": "DEVICE_NOT_READY",
                 "message": str(readiness.get("hint") or "设备尚未就绪"),
             },
-        )
-    if hub.agent_id_for_serial(serial) is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={"code": "AGENT_UNAVAILABLE", "message": "设备所属 Agent 不在线"},
         )
 
     request_id = uuid.uuid4().hex[:16]

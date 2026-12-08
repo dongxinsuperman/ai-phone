@@ -99,11 +99,19 @@ class DeviceLockStore:
 
     def peek(self, serial: str, *, now: Optional[float] = None) -> Optional[LockInfo]:
         """不加锁的快速查询；返回的是引用，调用方不要改。过期则视为不存在。"""
+        return self.peek_serial(serial, now=now) or self.peek_identity(self._identities.get(serial), now=now)
+
+    def peek_serial(self, serial: str, *, now: Optional[float] = None) -> Optional[LockInfo]:
+        """Look up the lock on this endpoint, independently of its current alias."""
         info = self._locks.get(serial)
-        if info is not None and not info.is_expired(now):
-            return info
-        for alias in self._locks_by_identity.get(self._identities.get(serial), ()):
-            if alias != serial and (info := self._locks.get(alias)) is not None and not info.is_expired(now):
+        return info if info is not None and not info.is_expired(now) else None
+
+    def peek_identity(self, identity: str | None, *, now: Optional[float] = None) -> Optional[LockInfo]:
+        """Find an active physical-device lock even after its route was removed."""
+        if identity is None:
+            return None
+        for serial in self._locks_by_identity.get(identity, ()):
+            if (info := self.peek_serial(serial, now=now)) is not None:
                 return info
         return None
 

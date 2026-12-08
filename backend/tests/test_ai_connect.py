@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -10,9 +11,11 @@ from ai_phone.ai_connect.agent_channel import NativeAgentChannel
 from ai_phone.ai_connect.android import allowed_service, hardware_serial
 from ai_phone.agent import native_direct
 from ai_phone.agent.ws_client import AgentWSClient
+from ai_phone.server.db import get_session_factory
 from ai_phone.server.hub import Hub
+from ai_phone.server.lockstore import LockConflict
 from ai_phone.server.models import Device
-from ai_phone.server.ws.agent_ws import _upsert_devices
+from ai_phone.server.ws.agent_ws import _apply_device_snapshot, _dispatch, _on_disconnect
 from ai_phone.shared import protocol as P
 
 
@@ -64,7 +67,6 @@ async def test_direct_claim_is_scoped_and_revoked(client, app, session):
     assert (await client.post(native, headers=held, json={"service": "host:devices"})).status_code == 400
     conn.native_channel = None
     assert (await client.get(screenshot, headers=held)).status_code == 503
-    from unittest.mock import AsyncMock
     temporarily_offline = SimpleNamespace(app=app, headers={"authorization": "Bearer " + body["token"]},
                                           accept=AsyncMock(), close=AsyncMock())
     await api.native_socket(body["session"].split("/")[-1], temporarily_offline)
@@ -99,12 +101,15 @@ async def test_direct_claim_is_scoped_and_revoked(client, app, session):
     assert (await client.delete(body["release"], headers=held)).status_code == 410
     assert (await client.get(rebound["session"], headers=held)).status_code == 403
     assert (await client.get(rebound["session"], headers=access)).status_code == 200
+    changed_lease = direct.leases[rebound["session_id"]]
     host.devices["A"] = 2
-    assert (await client.get(rebound["session"] + "/screenshot", headers=access)).status_code == 503
+    assert (await client.get(rebound["session"] + "/screenshot", headers=access)).status_code == 409
+    await changed_lease.return_task
     store = app.state.lock_store
-    replacement = await store.acquire("A", "feature", "job", force=True)
+    assert store.peek("A") is None
+    replacement = await store.acquire("A", "feature", "job")
     assert (await client.get(rebound["session"] + "/screenshot", headers=access)).status_code == 410
-    assert (await client.delete(rebound["release"], headers=access)).status_code == 204
+    assert (await client.delete(rebound["release"], headers=access)).status_code == 410
     assert store.peek("A").token == replacement.token
 
 
@@ -179,11 +184,10 @@ async def test_device_inventory_removes_stale_android_alias_without_releasing_fe
     hub = Hub()
     store = hub.vm_lock_store = app.state.lock_store
     address = "192.0.2.1:5555"
-    await hub.register_agent("agent", "mac", "Darwin", SimpleNamespace())
+    original = await hub.register_agent("agent", "mac", "Darwin", SimpleNamespace(), host_id="mac-host")
 
     async def report(devices):
-        await hub.set_devices("agent", {device["serial"] for device in devices})
-        await _upsert_devices("agent", devices, hub)
+        return await _apply_device_snapshot(hub, original, devices)
 
     def android(serial, identity, status="online"):
         return {"serial": serial, "platform": "android", "status": status,
@@ -206,11 +210,21 @@ async def test_device_inventory_removes_stale_android_alias_without_releasing_fe
     await report([usb, network])
     assert store.peek(address) is feature
 
-    await hub.register_agent("other", "windows", "Windows", SimpleNamespace())
-    await hub.set_devices("other", {address})
-    await _upsert_devices("other", [android(address, "device-b")], hub)
+    contender = await hub.register_agent("other", "windows", "Windows", SimpleNamespace(), host_id="win-host")
+    replacement = android(address, "device-b")
+    assert await _apply_device_snapshot(hub, contender, [replacement]) == set()
+    assert not contender.serials and hub.agent_id_for_serial(address) == original.agent_id
+    async with get_session_factory()() as session:
+        assert (await session.get(Device, address)).agent_id == original.agent_id
+    assert hub.get_device_extra(address)["adb_hardware_serial"] == "device-a"
+    assert store.peek(address) is feature
+
+    await report([usb])
+    assert store.peek(address) is None
+    assert await _apply_device_snapshot(hub, contender, [network]) == set()
+    assert await _apply_device_snapshot(hub, contender, [replacement]) == {address}
     other = await store.acquire(address, "direct", "session")
-    await hub.unregister_agent("agent")
+    await _on_disconnect(hub, store, original.agent_id, ws=original.ws)
     assert hub.agent_id_for_serial(address) == "other"
     assert await store.heartbeat("usb", feature.token) is feature
     store.set_device_identity("usb-b", "android:device-b")
@@ -221,6 +235,158 @@ async def test_device_inventory_removes_stale_android_alias_without_releasing_fe
     await hub.unregister_agent("other")
     assert store.peek(address) is None
     assert await store.release("usb", feature.token)
+
+
+@pytest.mark.parametrize("serial", ["192.0.2.10:5555", "emulator-5554", "127.0.0.1:7555"])
+async def test_device_telemetry_and_mirror_only_follow_the_admitted_agent(app, serial):
+    hub = Hub()
+    store = hub.vm_lock_store = app.state.lock_store
+    a = await hub.register_agent("a", "a", "test", SimpleNamespace(send_json=AsyncMock()), host_id="mac-a")
+    b = await hub.register_agent("b", "b", "test", SimpleNamespace(send_json=AsyncMock()), host_id="mac-b")
+    browser = AsyncMock()
+    await hub.subscribe(serial, browser)
+
+    def report(model):
+        return {"type": P.MSG_HELLO, "devices": [{"serial": serial, "platform": "android", "model": model}]}
+
+    await _dispatch(hub, store, "a", report("A"))
+    a.ws.send_json.assert_awaited_once_with({"type": P.MSG_START_MIRROR, "serial": serial})
+    await _dispatch(hub, store, "a", {"type": P.MSG_DEVICE_READINESS, "serial": serial, "ready": True})
+    browser.send_json.reset_mock()
+
+    await _dispatch(hub, store, "b", report("B"))
+    for kind in (P.MSG_DEVICE_UPDATE, P.MSG_DEVICE_READINESS, P.MSG_DEVICE_STATUS, P.MSG_FRAME,
+                 P.MSG_MIRROR_JPEG, P.MSG_VIDEO_INIT, P.MSG_VIDEO_SEGMENT):
+        await _dispatch(hub, store, "b", {"type": kind, "serial": serial, "status": "offline", "ready": False})
+    browser.send_json.assert_not_awaited()
+    b.ws.send_json.assert_not_awaited()
+    await _on_disconnect(hub, store, "b", ws=b.ws)
+    assert not b.serials and hub.owns_device(a, serial)
+    assert hub.get_device_extra(serial)["readiness"]["ready"]
+    async with get_session_factory()() as session:
+        device = await session.get(Device, serial)
+        assert (device.agent_id, device.model, device.status) == ("a", "A", "online")
+
+
+@pytest.mark.parametrize("held_by", ["run", "direct"])
+async def test_lost_route_stays_with_original_host_until_occupation_ends(app, held_by):
+    hub = Hub()
+    store = hub.vm_lock_store = app.state.lock_store
+    serial = "192.0.2.10:5555"
+    report = [{"serial": serial, "platform": "android", "extra": {"adb_hardware_serial": "phone-a"}}]
+    a = await hub.register_agent("a", "a", "test", object(), host_id="host-a")
+    b = await hub.register_agent("b", "b", "test", object(), host_id="host-b")
+    assert await _apply_device_snapshot(hub, a, report) == {serial}
+    if held_by == "run":
+        await hub.bind_run("run", "a", serial=serial)
+        assert store.peek(serial) is None  # an active Run can outlive a browser lock
+    else:
+        held = await store.acquire(serial, "direct", "session")
+    await hub.unregister_agent("a")
+
+    assert await _apply_device_snapshot(hub, b, report) == set()
+    assert hub.agent_id_for_serial(serial) is None
+    if held_by == "run":
+        await hub.unbind_run("run")
+    else:
+        assert store.peek(serial) is held
+        await store.release(serial, held.token)
+    assert await _apply_device_snapshot(hub, b, report) == {serial}
+    assert hub.owns_device(b, serial)
+    async with get_session_factory()() as session:
+        assert (await session.get(Device, serial)).agent_id == "b"
+
+
+async def test_concurrent_agent_reconnect_preserves_the_newest_committed_inventory(app):
+    hub = Hub()
+    store = hub.vm_lock_store = app.state.lock_store
+    initial_close, finish_close = asyncio.Event(), asyncio.Event()
+
+    async def close_initial(**_):
+        initial_close.set()
+        await finish_close.wait()
+
+    a = await hub.register_agent("a", "a", "test", SimpleNamespace(close=close_initial), host_id="host-a")
+    b = await hub.register_agent("b", "b", "test", object(), host_id="host-b")
+    serial = "192.0.2.10:5555"
+
+    def report(model):
+        return [{"serial": serial, "platform": "android", "model": model, "extra": {"reason": model}}]
+
+    await _apply_device_snapshot(hub, a, report("first"))
+    second = asyncio.create_task(hub.register_agent(
+        "a", "a", "test", SimpleNamespace(close=AsyncMock()), host_id="host-a",
+    ))
+    try:
+        await asyncio.wait_for(initial_close.wait(), 1)
+        assert hub.agent_id_for_serial(serial) is None  # reserved until a fresh hello commits
+        assert await _apply_device_snapshot(hub, b, report("contender")) == set()
+        latest = await hub.register_agent("a", "a", "test", object(), host_id="host-a")
+        assert await _apply_device_snapshot(hub, latest, report("latest")) == {serial}
+    finally:
+        finish_close.set()
+        middle = await second
+
+    await _dispatch(hub, store, "a", {"type": P.MSG_HELLO, "devices": report("late snapshot")}, conn=middle)
+    await _dispatch(hub, store, "a", {"type": P.MSG_DEVICE_UPDATE, "serial": serial, "status": "offline"}, conn=a)
+    await _on_disconnect(hub, store, "a", ws=a.ws)
+    await _on_disconnect(hub, store, "a", ws=middle.ws)
+    assert hub.owns_device(latest, serial) and hub.get_device_extra(serial)["reason"] == "latest"
+    async with get_session_factory()() as session:
+        device = await session.get(Device, serial)
+        assert (device.agent_id, device.model, device.status) == ("a", "latest", "online")
+
+
+async def test_usb_and_network_routes_share_the_physical_lock_across_agents(client, app):
+    hub = app.state.hub = Hub()
+    store = hub.vm_lock_store = app.state.lock_store
+    usb = "usb-serial"
+    network = "192.0.2.10:5555"
+    for agent_id, serial in (("usb-agent", usb), ("net-agent", network)):
+        conn = await hub.register_agent(agent_id, agent_id, "test", object(), host_id=agent_id)
+        conn.native_channel = NativeAgentChannel(conn)
+        await _apply_device_snapshot(hub, conn, [{"serial": serial, "platform": "android",
+                                                 "extra": {"adb_hardware_serial": "same-phone"}}])
+        await _dispatch(hub, store, agent_id, {"type": P.MSG_AI_DIRECT_INVENTORY, "devices": {serial: 1}})
+        await _dispatch(hub, store, agent_id, {"type": P.MSG_DEVICE_READINESS, "serial": serial, "ready": True})
+
+    feature = await store.acquire(usb, "feature", "job")
+    claim_url = api.BASE + "/sessions"
+    resp = await client.post(claim_url, json={"serial": network})
+    assert resp.status_code == 409 and "使用中" in resp.json()["detail"]
+    await store.release(usb, feature.token)
+    resp = await client.post(claim_url, json={"serial": network})
+    assert resp.status_code == 201
+    with pytest.raises(LockConflict):
+        await store.acquire(usb, "feature", "job")
+    session = resp.json()
+    assert (await client.delete(session["release"], headers={"Authorization": "Bearer " + session["token"]})).status_code == 204
+    assert store.peek(usb) is None and store.peek(network) is None
+
+
+async def test_fresh_snapshot_and_readiness_restore_availability_after_usb_moves(client, app):
+    hub = app.state.hub = Hub()
+    store = hub.vm_lock_store = app.state.lock_store
+    serial = "usb-serial"
+    snapshot = {"type": P.MSG_HELLO, "devices": [{"serial": serial, "platform": "android"}]}
+    ready = {"type": P.MSG_DEVICE_READINESS, "serial": serial, "ready": True}
+    for agent_id in ("a", "b"):
+        conn = await hub.register_agent(agent_id, agent_id, "test", object(), host_id=agent_id)
+        conn.native_channel = NativeAgentChannel(conn)
+        await _dispatch(hub, store, agent_id, snapshot)
+        await _dispatch(hub, store, agent_id, {"type": P.MSG_AI_DIRECT_INVENTORY, "devices": {serial: 1}})
+        await _dispatch(hub, store, agent_id, ready)
+    assert hub.agent_id_for_serial(serial) == "a"
+
+    await _dispatch(hub, store, "a", {"type": P.MSG_HELLO, "devices": []})
+    assert (await client.get("/api/devices/available")).json() == []
+    await _dispatch(hub, store, "b", snapshot)
+    assert hub.agent_id_for_serial(serial) == "b"
+    assert (await client.get("/api/devices/available")).json() == []
+    assert (await client.get(api.BASE + "/devices")).json() == []
+    await _dispatch(hub, store, "b", ready)
+    assert [row["serial"] for row in (await client.get("/api/devices/available")).json()] == [serial]
+    assert (await client.post(api.BASE + "/sessions", json={"serial": serial})).status_code == 201
 
 
 @pytest.mark.asyncio
@@ -357,7 +523,6 @@ async def test_native_and_feature_writes_share_agent_socket_and_waiters_cannot_c
 @pytest.mark.asyncio
 async def test_native_tunnels_route_to_two_agents_and_revoke_one_phone(client, app, session):
     from ai_phone.server.api._deps import lock_store
-    from ai_phone.server.ws.agent_ws import _dispatch
 
     class Socket:
         def __init__(self, headers=None):

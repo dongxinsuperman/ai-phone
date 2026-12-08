@@ -846,6 +846,10 @@ def test_vlm_loop_thresholds_refresh_on_override():
 @pytest.mark.asyncio
 async def test_agent_config_request_triggers_resend(monkeypatch):
     """M5 P1：Agent 发 MSG_AGENT_CONFIG_REQUEST（下发漏达补偿）→ Server 补发 MSG_AGENT_CONFIG。"""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from ai_phone.server.hub import Hub
     from ai_phone.server.ws.agent_ws import _dispatch
     from ai_phone.shared import protocol as P
     import ai_phone.config as cfg
@@ -856,18 +860,11 @@ async def test_agent_config_request_triggers_resend(monkeypatch):
         lambda: {"phone_vlm_provider": "doubao", "run_max_steps": 100},
     )
 
-    sent: list = []
-
-    class _FakeHub:
-        def touch_agent(self, _aid):  # _dispatch 开头会调
-            pass
-
-        async def send_to_agent(self, aid, msg):
-            sent.append((aid, msg))
-
-    await _dispatch(_FakeHub(), None, "agent-1", {"type": P.MSG_AGENT_CONFIG_REQUEST})
-    assert len(sent) == 1
-    aid, msg = sent[0]
-    assert aid == "agent-1"
+    hub = Hub()
+    socket = SimpleNamespace(send_json=AsyncMock())
+    await hub.register_agent("agent-1", "test", "test", socket)
+    await _dispatch(hub, None, "agent-1", {"type": P.MSG_AGENT_CONFIG_REQUEST})
+    socket.send_json.assert_awaited_once()
+    (msg,) = socket.send_json.await_args.args
     assert msg["type"] == P.MSG_AGENT_CONFIG
     assert isinstance(msg.get("config"), dict)  # 补发的是可下发配置快照

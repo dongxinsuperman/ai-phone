@@ -22,6 +22,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from ipaddress import ip_address
 from pathlib import Path
 from threading import Lock
 from typing import List, Optional, Tuple
@@ -30,7 +31,7 @@ from PIL import Image
 from adbutils import AdbDevice, adb
 from loguru import logger
 
-from ai_phone.ai_connect.android import adb_transport_id, is_forwarded_adb, is_local_emulator
+from ai_phone.ai_connect.android import adb_transport_id, is_forwarded_adb, is_network_adb
 from ai_phone.config import get_settings
 
 from .base import AlbumSaveResult, BaseDriver, DeviceInfo
@@ -816,6 +817,20 @@ _DISCOVERY_INFO: dict[tuple[str, int], _DiscoveryEntry] = {}
 _DISCOVERY_WORKERS = 4
 
 
+def _is_remote_adb(serial: str) -> bool:
+    if not is_network_adb(serial):
+        return False
+    host, separator, port = serial.rpartition(":")
+    if not separator or not port.isdecimal():
+        return True  # Wireless debugging can be listed by its mDNS service name.
+    if host.lower().rstrip(".") == "localhost":
+        return False
+    try:
+        return not ip_address(host.removeprefix("[").removesuffix("]")).is_loopback
+    except ValueError:
+        return True
+
+
 def list_android_devices(
     include_offline: bool = False, *, ignore_network_adb: bool = False, exclude_forwarded_adb: bool = False,
 ) -> List[DeviceInfo]:
@@ -839,7 +854,7 @@ def list_android_devices(
         for index, d in enumerate(devices):
             if exclude_forwarded_adb and is_forwarded_adb(d.serial, d.tags):
                 continue
-            if ignore_network_adb and not (d.tags.get("usb") or is_local_emulator(d.serial)):
+            if ignore_network_adb and not d.tags.get("usb") and _is_remote_adb(d.serial):
                 continue
             if d.state != "device":
                 if include_offline:

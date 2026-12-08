@@ -49,20 +49,23 @@ def test_platform_scans_run_independently_but_keep_output_order(monkeypatch):
     assert [d.platform for d in drivers.list_all_devices()] == ["android", "ios", "harmony", "ios_sim"]
 
 
-@pytest.mark.parametrize("ignore_network", [False, True])
-async def test_agent_android_discovery_excludes_proxies(monkeypatch, ignore_network):
+@pytest.mark.parametrize("configured_value", [None, "false", "true"])
+async def test_agent_android_discovery_excludes_proxies(monkeypatch, configured_value):
     env_name = "AI_PHONE_ANDROID_IGNORE_NETWORK_ADB"
-    if ignore_network:
-        monkeypatch.setenv(env_name, "true")
-    else:
+    if configured_value is None:
         monkeypatch.delenv(env_name, raising=False)
+    else:
+        monkeypatch.setenv(env_name, configured_value)
     settings = Settings(_env_file=None, android_setup_stay_awake=False)
+    ignore_network = configured_value != "false"
+    assert settings.android_ignore_network_adb == ignore_network
     monkeypatch.setattr(drivers, "get_settings", lambda: settings)
     monkeypatch.setattr(android, "get_settings", lambda: settings)
     monkeypatch.setattr(drivers, "list_android_devices", android.list_android_devices)
 
     local_devices = [
         AdbDeviceInfo("usb-phone", "device", tags={"usb": "1-2"}),
+        AdbDeviceInfo("usb-without-tag", "device"),
         AdbDeviceInfo("emulator-5554", "device"),
         AdbDeviceInfo("usb-offline", "offline", tags={"usb": "1-3"}),
     ]
@@ -95,7 +98,9 @@ async def test_agent_android_discovery_excludes_proxies(monkeypatch, ignore_netw
 
     monkeypatch.setattr(android, "AndroidDriver", make_driver)
     devices = drivers.list_all_devices(include_offline=True)
-    expected = local_devices if ignore_network else local_devices + loopback_devices + network_devices
+    expected = local_devices + loopback_devices
+    if not ignore_network:
+        expected += network_devices
 
     assert [d.serial for d in devices] == [d.serial for d in expected]
     assert sorted(args.kwargs["serial"] for args in adb_device.call_args_list) == sorted(

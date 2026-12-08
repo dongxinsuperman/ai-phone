@@ -7,8 +7,8 @@
 - 广播 Agent 上行事件到订阅该 serial 的所有浏览器
 
 并发模型：
-- 单进程单 asyncio loop；所有 mutation 段内都没有 await
-- 路由表不加锁；下行写入由每条 Agent 连接自己的锁串行化
+- 单进程单 asyncio loop，设备归属变更与对应 DB 事务串行提交
+- 下行写入由每条 Agent 连接自己的锁串行化
 - 真要做多 Server 副本，应该换 Redis pub/sub，届时 locking 由后端存储保证
 """
 from __future__ import annotations
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from .lockstore import DeviceLockStore
 
 AgentPayload = Dict[str, Any] | Callable[[], Dict[str, Any]]
+_CONFLICT_LOG_INTERVAL = 60.0
 
 
 @dataclass
@@ -41,6 +42,8 @@ class AgentConn:
     capabilities: Set[str] = field(default_factory=set)
     host_id: str = ""
     native_channel: NativeAgentChannel | None = None
+    generation: object = field(default_factory=object, init=False, repr=False)
+    inventory_ready: bool = field(default=False, init=False)
     last_sent_at: float | None = field(default=None, init=False)
     _send_gate: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _disconnected: bool = field(default=False, init=False, repr=False)
@@ -58,11 +61,26 @@ class AgentConn:
             self.native_channel.disconnect()
 
 
+@dataclass(frozen=True)
+class DeviceOwner:
+    agent_id: str
+    host_id: str
+    identity: str | None
+
+    def matches(self, conn: AgentConn) -> bool:
+        # A restored Run or a legacy Agent may only have an Agent ID.
+        return self.host_id == conn.host_id if self.host_id else self.agent_id == conn.agent_id
+
+
 class Hub:
     def __init__(self) -> None:
         self._agents: Dict[str, AgentConn] = {}
         self._serial_to_agent: Dict[str, str] = {}
+        self.device_inventory_lock = asyncio.Lock()
+        self._device_owners: dict[str, DeviceOwner] = {}
+        self._device_conflicts: dict[tuple[str, str], tuple[float, int]] = {}
         self._run_to_agent: Dict[str, str] = {}
+        self._run_devices: dict[str, tuple[str, str | None]] = {}
         self.vm_lock_store: DeviceLockStore | None = None
         self._subs: Dict[str, Set[WebSocket]] = {}
         # serial -> agent 上报的非持久化元信息（如 unauthorized 原因）。
@@ -135,6 +153,12 @@ class Hub:
         conn = self._agents.get(agent_id)
         return conn.host_id if conn else ""
 
+    def agent_connection(self, agent_id: str) -> AgentConn | None:
+        return self._agents.get(agent_id)
+
+    def owns_device(self, conn: AgentConn, serial: str) -> bool:
+        return self._agents.get(conn.agent_id) is conn and self.agent_id_for_serial(serial) == conn.agent_id
+
     def agent_native_channel(self, agent_id: str | None) -> NativeAgentChannel | None:
         conn = self._agents.get(agent_id) if agent_id else None
         return conn.native_channel if conn else None
@@ -181,27 +205,28 @@ class Hub:
     async def register_agent(
         self, agent_id: str, agent_name: str, host_os: str, ws: WebSocket, *, host_id: str = ""
     ) -> AgentConn:
-        old = self._agents.pop(agent_id, None)
+        conn = AgentConn(agent_id=agent_id, agent_name=agent_name, host_os=host_os, ws=ws, host_id=host_id)
+        async with self.device_inventory_lock:
+            old = self._agents.get(agent_id)
+            if old is not None:
+                old.disconnect()
+                if old.host_id == host_id:
+                    # Reserve the admitted serials until this socket's hello commits.
+                    conn.serials = set(old.serials)
+                    self.clear_device_extra(conn.serials)
+                else:
+                    for serial in old.serials:
+                        self._drop_device_route(old, serial)
+            conn.run_ids = {r for r, aid in self._run_to_agent.items() if aid == agent_id}
+            # Publish the new connection before awaiting a potentially slow close.
+            self._agents[agent_id] = conn
         if old is not None:
-            old.disconnect()
             logger.warning("Agent {} 重复注册，旧连接将被替换", agent_id)
-            for s in old.serials:
-                self._drop_device_route(agent_id, s)
-            # 同 id 重连：**不**清 old 的 run→agent 路由（保留，下面统一并入新连接）。
-            # serial 路由不迁——Agent 重连的 hello/set_devices 会自然重建。
             try:
                 await old.ws.close(code=4000, reason="replaced by new connection")
             except Exception:  # noqa: BLE001
                 pass
 
-        conn = AgentConn(agent_id=agent_id, agent_name=agent_name, host_os=host_os, ws=ws, host_id=host_id)
-        # 把所有仍指向本 agent_id 的 run 路由并入新连接的 run_ids，覆盖两种来源：
-        # ① 同 id 重连（网络抖动、同进程）——旧连接在飞的 Run，进程没死还在跑；
-        # ② Server 重启恢复时 bind_run——彼时 Agent 还没连上、conn.run_ids 没写上。
-        # 这样 send_to_run 可达（下行 stop/cancel 投得到），且本连接日后断开时
-        # _on_disconnect 能从 conn.run_ids 取到这些 Run 做孤儿回收，不漏。
-        conn.run_ids = {r for r, aid in self._run_to_agent.items() if aid == agent_id}
-        self._agents[agent_id] = conn
         logger.info("Agent 上线 | id={} name={} host_os={}", agent_id, agent_name, host_os)
         return conn
 
@@ -215,55 +240,120 @@ class Hub:
         的旧连接** 的 finally 不会误把刚注册进来的新连接 pop 掉、清掉它的设备 / run 路由。
         ``ws=None`` 退化为按 agent_id 注销（兼容旧调用，如单测）。
         """
-        conn = self._agents.get(agent_id)
-        if conn is None:
-            return None
-        if ws is not None and conn.ws is not ws:
-            # 当前登记的是同 id 的更新连接，这条是过期的旧连接 —— 不动任何路由。
-            return None
-        self._agents.pop(agent_id, None)
-        conn.disconnect()
-        for s in conn.serials:
-            self._drop_device_route(agent_id, s)
-        for r in list(conn.run_ids):
-            self._run_to_agent.pop(r, None)
+        async with self.device_inventory_lock:
+            conn = self._agents.get(agent_id)
+            if conn is None or (ws is not None and conn.ws is not ws):
+                return None
+            self._agents.pop(agent_id)
+            conn.disconnect()
+            for serial in conn.serials:
+                self._drop_device_route(conn, serial)
+            for r in conn.run_ids:
+                self._run_to_agent.pop(r, None)
         logger.info("Agent 下线 | id={} serials={}", agent_id, sorted(conn.serials))
         return conn
 
     async def attach_device(self, agent_id: str, serial: str) -> None:
-        conn = self._agents.get(agent_id)
-        if conn is None:
-            return
-        conn.serials.add(serial)
-        self._serial_to_agent[serial] = agent_id
+        async with self.device_inventory_lock:
+            if conn := self._agents.get(agent_id):
+                if serial in self.admit_device_claims(conn, {serial: None}):
+                    self._publish_device_owner(conn, serial, None)
+                    conn.inventory_ready = True
 
     async def detach_device(self, agent_id: str, serial: str) -> None:
         conn = self._agents.get(agent_id)
-        if conn is None:
-            return
-        conn.serials.discard(serial)
-        self._drop_device_route(agent_id, serial)
+        async with self.device_inventory_lock:
+            if conn is not None and self._agents.get(agent_id) is conn:
+                conn.serials.discard(serial)
+                self._drop_device_route(conn, serial)
 
-    def _drop_device_route(self, agent_id: str, serial: str) -> None:
-        if self._serial_to_agent.get(serial) == agent_id:
+    def _drop_device_route(self, conn: AgentConn, serial: str) -> None:
+        if self._serial_to_agent.get(serial) == conn.agent_id:
             self._serial_to_agent.pop(serial, None)
+            owner = self._device_owners.get(serial)
+            if not owner or not self._device_occupied(serial, owner.identity):
+                self._device_owners.pop(serial, None)
             if self.vm_lock_store is not None:
                 self.vm_lock_store.clear_device_identity(serial)
+            self.clear_device_extra({serial})
+
+    def _device_occupied(self, serial: str, identity: str | None) -> bool:
+        store = self.vm_lock_store
+        if store is not None and (store.peek_serial(serial) or store.peek_identity(identity)):
+            return True
+        return any(serial == device or (identity is not None and identity == physical)
+                   for device, physical in self._run_devices.values())
+
+    def admit_device_claims(self, conn: AgentConn, reported: dict[str, str | None]) -> dict[str, str | None]:
+        """Decide claims under the inventory lock, before persisting the snapshot."""
+        if self._agents.get(conn.agent_id) is not conn:
+            return {}
+        now = time.monotonic()
+        for serial, owner in list(self._device_owners.items()):
+            if serial not in self._serial_to_agent and not self._device_occupied(serial, owner.identity):
+                del self._device_owners[serial]
+        for key, (logged_at, _) in list(self._device_conflicts.items()):
+            if now - logged_at >= 2 * _CONFLICT_LOG_INTERVAL:
+                del self._device_conflicts[key]
+
+        accepted = {}
+        warnings = []
+        reporter = conn.host_id or conn.agent_id
+        for serial, identity in reported.items():
+            owner = self._device_owners.get(serial)
+            route = self._serial_to_agent.get(serial)
+            if route is not None and route != conn.agent_id:
+                reason = "owned"
+            elif owner and not owner.matches(conn) and self._device_occupied(
+                serial, owner.identity if identity is None or owner.identity == identity else None,
+            ):
+                reason = "occupied"
+            else:
+                accepted[serial] = identity
+                self._device_conflicts.pop((serial, reporter), None)
+                continue
+
+            key = (serial, reporter)
+            logged_at, count = self._device_conflicts.get(key, (float("-inf"), 0))
+            count += 1
+            if now - logged_at >= _CONFLICT_LOG_INTERVAL:
+                warnings.append({"serial": serial, "owner": route or owner.agent_id, "reason": reason, "count": count})
+                logged_at, count = now, 0
+            self._device_conflicts[key] = (logged_at, count)
+        if warnings:
+            logger.warning("Agent 设备归属冲突 | reporter={} host={} conflicts={}", conn.agent_id, reporter, warnings)
+        return accepted
+
+    def _publish_device_owner(self, conn: AgentConn, serial: str, identity: str | None) -> None:
+        previous = self._device_owners.get(serial)
+        if identity and previous and previous.identity and identity != previous.identity:
+            self.clear_device_extra({serial})
+        known_identity = identity or (previous.identity if previous and previous.matches(conn) else None)
+        self._device_owners[serial] = DeviceOwner(conn.agent_id, conn.host_id, known_identity)
+        self._serial_to_agent[serial] = conn.agent_id
+        conn.serials.add(serial)
+        if self.vm_lock_store is not None:
+            if identity:
+                self.vm_lock_store.set_device_identity(serial, identity)
+            else:
+                self.vm_lock_store.clear_device_identity(serial)
+
+    def publish_device_claims(self, conn: AgentConn, accepted: dict[str, str | None]) -> None:
+        """Publish the admitted set immediately after the DB transaction commits."""
+        for serial in conn.serials - accepted.keys():
+            self._drop_device_route(conn, serial)
+        conn.serials = set()
+        for serial, identity in accepted.items():
+            self._publish_device_owner(conn, serial, identity)
+        conn.inventory_ready = True
+        conn.last_seen_at = time.time()
 
     async def set_devices(self, agent_id: str, serials: Set[str]) -> None:
-        """全量替换一个 Agent 的设备集合，做差分后更新反查表。"""
-        conn = self._agents.get(agent_id)
-        if conn is None:
-            return
-        conn.last_seen_at = time.time()
-        old = conn.serials
-        to_remove = old - serials
-        to_add = serials - old
-        for s in to_remove:
-            self._drop_device_route(agent_id, s)
-        for s in to_add:
-            self._serial_to_agent[s] = agent_id
-        conn.serials = set(serials)
+        """Update routes for callers with no persisted device snapshot."""
+        async with self.device_inventory_lock:
+            if conn := self._agents.get(agent_id):
+                accepted = self.admit_device_claims(conn, dict.fromkeys(serials))
+                self.publish_device_claims(conn, accepted)
 
     def touch_agent(self, agent_id: str) -> None:
         conn = self._agents.get(agent_id)
@@ -292,13 +382,17 @@ class Hub:
     # ------------------------------------------------------------------
     # Run 路由
     # ------------------------------------------------------------------
-    async def bind_run(self, run_id: str, agent_id: str) -> None:
+    async def bind_run(self, run_id: str, agent_id: str, *, serial: str | None = None) -> None:
         self._run_to_agent[run_id] = agent_id
         conn = self._agents.get(agent_id)
         if conn is not None:
             conn.run_ids.add(run_id)
+        if serial:
+            owner = self._device_owners.setdefault(serial, DeviceOwner(agent_id, conn.host_id if conn else "", None))
+            self._run_devices[run_id] = (serial, owner.identity)
 
     async def unbind_run(self, run_id: str) -> None:
+        self._run_devices.pop(run_id, None)
         agent_id = self._run_to_agent.pop(run_id, None)
         if agent_id is None:
             return
@@ -307,7 +401,9 @@ class Hub:
             conn.run_ids.discard(run_id)
 
     def agent_id_for_serial(self, serial: str) -> Optional[str]:
-        return self._serial_to_agent.get(serial)
+        agent_id = self._serial_to_agent.get(serial)
+        conn = self._agents.get(agent_id) if agent_id else None
+        return agent_id if conn and conn.inventory_ready else None
 
     def serials_for_agent(self, agent_id: str) -> Set[str]:
         """Return a snapshot of this Agent's current device routes."""
@@ -332,7 +428,7 @@ class Hub:
             return False
 
     async def send_to_serial(self, serial: str, payload: Dict[str, Any]) -> bool:
-        aid = self._serial_to_agent.get(serial)
+        aid = self.agent_id_for_serial(serial)
         if aid is None:
             return False
         return await self.send_to_agent(aid, payload)
@@ -344,7 +440,7 @@ class Hub:
         ``runs.agent_id_at_start``；这是给那条路用的薄 accessor，避免外部直
         接读 ``_serial_to_agent`` 私有字典。
         """
-        return self._serial_to_agent.get(serial)
+        return self.agent_id_for_serial(serial)
 
     async def send_to_run(self, run_id: str, payload: Dict[str, Any]) -> bool:
         aid = self._run_to_agent.get(run_id)

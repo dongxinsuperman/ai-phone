@@ -21,9 +21,10 @@ from ai_phone.shared import protocol as P
 class StubAgent:
     transports = {"usb-one": 7, "usb-two": 11, "usb-legacy": 13}
 
-    def __init__(self, hub, store):
+    def __init__(self, hub, store, agent_id="agent"):
         self.hub = hub
         self.store = store
+        self.agent_id = agent_id
         self.calls = []
         self.revisions = Counter()
         self.errors = {}
@@ -74,7 +75,7 @@ class StubAgent:
                 response.update(device_x=message["x"], device_y=message["y"])
             else:
                 assert action in {"back", "home", "scroll", "open_app", "input"}
-        await _dispatch(self.hub, self.store, "agent", response)
+        await _dispatch(self.hub, self.store, self.agent_id, response)
 
     def mutations(self):
         return [msg for msg in self.calls if msg["action"] not in {"bind", "screenshot", "observe"}]
@@ -170,10 +171,10 @@ async def test_claim_does_not_publish_a_lease_when_native_binding_changes(client
         if interruption == "transport_lost":
             agent.hub.agent_native_channel("agent").devices.pop("usb-one")
         if interruption == "host_replaced":
-            conn = await agent.hub.register_agent("agent2", "mac", "Darwin", agent, host_id="usb-host")
+            conn = await agent.hub.register_agent("agent", "mac", "Darwin", agent, host_id="usb-host")
             conn.native_channel = NativeAgentChannel(agent)
             conn.native_channel.devices = agent.transports.copy()
-            await agent.hub.set_devices("agent2", set(agent.transports))
+            await agent.hub.set_devices("agent", set(agent.transports))
         if interruption == "lost_lock":
             await original("usb-one", "feature-job", "job", force=True)
         return lock
@@ -346,7 +347,7 @@ async def test_observation_transport_failure_preserves_successful_tap_receipt(cl
         if message["action"] != "observe":
             await send(message)
         elif failure == "disconnect":
-            await _on_disconnect(agent.hub, agent.store, "agent", set(), ws=agent)
+            await _on_disconnect(agent.hub, agent.store, "agent", ws=agent)
 
     monkeypatch.setattr(agent, "send_json", send_without_observation)
     response = await client.post(lease["api"]["act"], headers=headers, json={
@@ -423,7 +424,72 @@ async def test_agent_id_reregistered_on_another_host_cannot_operate_the_claimed_
     await agent.hub.set_devices("agent", {"usb-one"})
     response = await client.post(lease["api"]["act"], headers=headers, json={
         "action": "tap", "frame_id": frame["frame_id"], "target": frame["targets"][0]["id"]})
-    assert response.status_code == 409 and not agent.mutations()
+    assert response.status_code == 503 and not agent.mutations()
+
+
+@pytest.mark.parametrize("reconnect", ["same-agent", "new-agent", "new-transport", "different-phone", "reclaim"])
+async def test_same_host_recovers_only_the_original_android_lease(client, app, agent, reconnect):
+    hub = agent.hub
+    store = hub.vm_lock_store = agent.store
+    serial = "192.0.2.7:5555"
+    capabilities = [P.CAP_UNIFIED_OPERATIONS, P.CAP_ANDROID_OBSERVATION]
+
+    async def report(socket, hardware, transport):
+        agent_id = socket.agent_id
+        await _dispatch(hub, store, agent_id, {
+            "type": P.MSG_HELLO, "capabilities": capabilities, "devices": [
+                {"serial": serial, "platform": "android", "extra": {"adb_hardware_serial": hardware}},
+            ],
+        })
+        await _dispatch(hub, store, agent_id, {"type": P.MSG_AI_DIRECT_INVENTORY, "devices": {serial: transport}})
+        await _dispatch(hub, store, agent_id, {"type": P.MSG_DEVICE_READINESS, "serial": serial, "ready": True})
+
+    agent.transports = {serial: 7}
+    await report(agent, "original-hardware", 7)
+    session, headers = await claim(client, serial)
+    previous = await observe(client, session, headers)
+    before = api.state(app).leases[session["session_id"]]
+    old_lock = store.peek(serial)
+    await _on_disconnect(hub, store, "agent", ws=agent)
+    assert store.peek(serial) is old_lock and hub.agent_id_for_serial(serial) is None
+
+    new_id = "agent" if reconnect == "same-agent" else "new-agent"
+    transport = 13 if reconnect == "new-transport" else 7
+    hardware = "replacement-hardware" if reconnect in {"different-phone", "reclaim"} else "original-hardware"
+    replacement = StubAgent(hub, store, agent_id=new_id)
+    replacement.transports = {serial: transport}
+    conn = await hub.register_agent(new_id, "mac", "Darwin", replacement, host_id="usb-host")
+    conn.native_channel = NativeAgentChannel(conn)
+    await report(replacement, hardware, transport)
+    assert hub.owns_device(conn, serial) and store.peek(serial) is old_lock
+
+    if reconnect == "reclaim":
+        new_session, new_headers = await claim(client, serial)
+        assert store.peek(serial) is not old_lock
+        assert (await client.get(session["session"], headers=headers)).status_code == 410
+        assert (await client.delete(new_session["release"], headers=new_headers)).status_code == 204
+        return
+
+    stale = {"action": "tap", "target": "A1", "frame_id": previous["frame_id"]}
+    response = await client.post(session["api"]["act"], headers=headers, json=stale)
+    assert response.status_code == 409 and not replacement.calls
+    if reconnect in {"new-transport", "different-phone"}:
+        await asyncio.wait_for(asyncio.shield(before.return_task), 1)
+        assert store.peek(serial) is None
+        assert (await client.get(session["session"], headers=headers)).status_code == 410
+        await claim(client, serial)
+        return
+
+    assert store.peek(serial) is old_lock
+    assert (await client.post(session["api"]["act"], headers=headers, json={"action": "home"})).status_code == 409
+    assert not replacement.calls
+    current = await observe(client, session, headers)
+    assert current["frame_id"] != previous["frame_id"]
+    assert (await client.post(session["api"]["act"], headers=headers,
+                              json={**stale, "frame_id": current["frame_id"]})).status_code == 200
+    assert [call["action"] for call in replacement.mutations()] == ["tap"]
+    assert (await client.delete(session["release"], headers=headers)).status_code == 204
+    assert store.peek(serial) is None
 
 
 async def test_marked_screenshot_and_located_text_have_the_same_contract_on_observe_and_act(client, agent):
