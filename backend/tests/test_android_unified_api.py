@@ -416,6 +416,16 @@ async def test_native_activity_invalidates_only_its_own_frame_and_an_overlapping
     assert fresh["frame_id"] != first["frame_id"] and fresh["native"] == first["native"]
 
 
+async def reconnect_agent(agent, capabilities):
+    hub = agent.hub
+    await hub.unregister_agent("agent", ws=agent)
+    conn = await hub.register_agent("agent", "mac", "Darwin", agent, host_id="usb-host")
+    conn.native_channel = NativeAgentChannel(agent)
+    conn.native_channel.devices = agent.transports.copy()
+    hub.set_agent_capabilities("agent", capabilities)
+    await hub.set_devices("agent", set(agent.transports))
+
+
 @pytest.mark.parametrize("reconnect", [False, True], ids=["active", "resumed"])
 @pytest.mark.parametrize("supports_observe", [True, False], ids=["observe", "screen-only"])
 async def test_android_screen_rejects_native_write_during_capture(
@@ -434,12 +444,7 @@ async def test_android_screen_rejects_native_write_during_capture(
     point = {"frame_id": previous.headers["x-ai-phone-frame-id"], "x": 4, "y": 7}
 
     if reconnect:
-        await hub.unregister_agent("agent", ws=agent)
-        conn = await hub.register_agent("agent", "mac", "Darwin", agent, host_id="usb-host")
-        conn.native_channel = NativeAgentChannel(agent)
-        conn.native_channel.devices = agent.transports.copy()
-        hub.set_agent_capabilities("agent", capabilities)
-        await hub.set_devices("agent", set(agent.transports))
+        await reconnect_agent(agent, capabilities)
 
     async def capture_during(activity):
         captured, deliver = asyncio.Event(), asyncio.Event()
@@ -474,6 +479,80 @@ async def test_android_screen_rejects_native_write_during_capture(
     point["frame_id"] = fresh.headers["x-ai-phone-frame-id"]
     assert (await client.post(tap_url, headers=headers, json=point)).status_code == 200
     assert [call["action"] for call in agent.mutations()] == ["tap"]
+
+
+@pytest.mark.parametrize("reconnect", [False, True], ids=["active", "resumed"])
+@pytest.mark.parametrize("route, action", [
+    ("tap", {"x": 4, "y": 7}),
+    ("act", {"action": "tap", "target": "A1"}),
+    ("act", {"action": "scroll", "target": "A2", "direction": "up"}),
+    ("act", {"action": "home"}),
+], ids=["screen-tap", "target-tap", "scroll", "home-with-frame"])
+async def test_queued_android_frame_action_rechecks_native_writes(
+    client, app, agent, monkeypatch, reconnect, route, action,
+):
+    session, headers = await claim(client, "usb-one")
+    direct = api.state(app)
+    lease = direct.leases[session["session_id"]]
+    if reconnect:
+        await reconnect_agent(agent, [P.CAP_UNIFIED_OPERATIONS, P.CAP_ANDROID_OBSERVATION])
+    conn = agent.hub.agent_connection("agent")
+    send = conn.send_json
+
+    async def queued_action(activity, *, with_frame=True):
+        if route == "tap":
+            screen = await client.get(session["api"]["screenshot"], headers=headers)
+            frame_id = screen.headers["x-ai-phone-frame-id"]
+        else:
+            frame_id = (await observe(client, session, headers))["frame_id"]
+        body = {**action, "frame_id": frame_id} if with_frame else action
+        waiting = asyncio.Event()
+
+        async def notify(payload):
+            waiting.set()
+            await send(payload)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(conn, "send_json", notify)
+            async with conn._send_gate:
+                pending = asyncio.create_task(client.post(session["api"][route], headers=headers, json=body))
+                await asyncio.wait_for(waiting.wait(), 2)
+                assert not agent.mutations()
+                await activity(lease, agent.store, agent.hub)
+            return await asyncio.wait_for(pending, 2)
+
+    rejected = await queued_action(direct.activity)
+    assert rejected.status_code == 409 and "操作未发送" in rejected.json()["detail"]
+    assert not agent.mutations() and lease.screen is None
+    assert not any(p.hub is agent.hub for p in unified._pending.values())
+
+    if action.get("action") == "home":
+        # Navigation without a frame ID remains independent of the screen.
+        retry = await queued_action(direct.activity, with_frame=False)
+    else:
+        retry = await queued_action(direct.renew_activity)
+    assert retry.status_code == 200
+    sent, = agent.mutations()
+    assert sent["action"] == action.get("action", "tap")
+    assert {"frame_id", "frame_guard", "native_revision"}.isdisjoint(sent)
+
+
+async def test_native_write_after_send_starts_does_not_mask_transport_failure(client, app, agent):
+    session, headers = await claim(client, "usb-one")
+    frame = await observe(client, session, headers)
+    direct = api.state(app)
+    lease = direct.leases[session["session_id"]]
+
+    async def broken_write(message):
+        agent.calls.append(message)
+        await direct.activity(lease, agent.store, agent.hub)
+        raise BrokenPipeError
+
+    agent.send_json = broken_write
+    body = {"action": "tap", "target": "A1", "frame_id": frame["frame_id"]}
+    result = await client.post(session["api"]["act"], headers=headers, json=body)
+    assert result.status_code == 503 and result.json()["action_status"] == "unknown"
+    assert len(agent.mutations()) == 1
 
 
 async def test_agent_id_reregistered_on_another_host_cannot_operate_the_claimed_phone(client, agent):

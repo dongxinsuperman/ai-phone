@@ -93,6 +93,13 @@ class Lease:
         self.native_revision += 1
         self.screen = None
 
+    def frame_guard(self, frame_id: str | None) -> unified.FrameGuard | None:
+        if frame_id is None or self.unified_target.platform != "android":
+            return None
+        # /act consumes the screen before dispatch. Only native invalidation changes this revision.
+        revision = self.native_revision
+        return lambda: self.native_revision == revision
+
 
 def _android_lease_identity(serial, extra) -> tuple[str, str] | None:
     if instance := extra.get("vm_instance_id"):
@@ -736,9 +743,10 @@ async def unified_tap(ident: str, body: unified.Tap, request: Request, store: De
         if lease.needs_observation and (lease.unified_target.platform != "android" or lease.screen is None):
             raise HTTPException(409, "设备已重连，请先获取当前画面")
         screen = unified.tap_screen(lease, body)
+        guard = lease.frame_guard(body.frame_id)
         await direct.renew(lease, store)
         try:
-            result = await unified.tap(hub, lease, body, screen)
+            result = await unified.tap(hub, lease, body, screen, frame_guard=guard)
             direct.check_lease(lease, store)
             return result
         finally:
@@ -812,11 +820,12 @@ async def act(ident: str, body: android_actions.Action, request: Request, respon
             raise HTTPException(409, "设备已重连，请用 observe 获取当前画面")
         previous = lease.screen
         params = android_actions.parameters(body, previous, lease.unified_target.platform)
+        guard = lease.frame_guard(body.frame_id)
         await direct.renew(lease, store)
         # A concurrent caller cannot reuse the old target after an input is sent.
         lease.screen = None
         try:
-            await unified.operate(hub, lease, body.action, **params)
+            await unified.operate(hub, lease, body.action, frame_guard=guard, **params)
         except HTTPException as exc:
             if exc.status_code < 500:
                 raise

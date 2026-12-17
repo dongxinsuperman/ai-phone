@@ -5,6 +5,7 @@ import asyncio
 import base64
 import secrets
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from struct import unpack_from
 from uuid import UUID
@@ -25,6 +26,7 @@ COMMAND_TIMEOUT = 10
 MOBILE_OBSERVE_TIMEOUT = 20
 MUTATIONS = ("tap", "scroll", "input", "back", "home", "open_app")
 READS = ("observe", "screenshot")
+FrameGuard = Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -126,7 +128,7 @@ def agent_for_device(dev, hub: Hub) -> str | None:
 
 async def request(hub: Hub, agent_id: str, serial: str, action: str, *,
                   platform: str = "android", binding: str | None = None, instance_id: str | None = None,
-                  generation: object | None = None, **params) -> dict:
+                  generation: object | None = None, frame_guard: FrameGuard | None = None, **params) -> dict:
     physical_ios = platform == "ios" and "transport" in params
     simulator = platform != "android" and not physical_ios and not (platform == "harmony" and instance_id is None)
     if physical_ios:
@@ -156,14 +158,19 @@ async def request(hub: Hub, agent_id: str, serial: str, action: str, *,
     timeout = MOBILE_OBSERVE_TIMEOUT if platform != "android" and action == "observe" else COMMAND_TIMEOUT
     expires_at = loop.time() + timeout
     legacy_deadline = time.time() + timeout
+    rejection: str | None = None
 
     def payload():
+        nonlocal rejection
         # The shared Agent send lock may be busy. Stamp the budget only when the frame can be sent.
         if not hub.owns_device(conn, serial):
             raise RuntimeError("设备归属已变化")
         remaining = min(timeout, expires_at - loop.time())
         if remaining <= 0:
             raise TimeoutError
+        if frame_guard is not None and not frame_guard():
+            rejection = "排队期间画面已失效，操作未发送，请重新获取画面"
+            raise RuntimeError(rejection)
         return {
             "type": message, "request_id": ident, "serial": serial, "action": action,
             **params, "deadline": legacy_deadline, "timeout_sec": remaining,
@@ -173,6 +180,9 @@ async def request(hub: Hub, agent_id: str, serial: str, action: str, *,
         async with asyncio.timeout(timeout + 2):
             sent = await hub.send_to_agent(agent_id, payload)
             if not sent:
+                # Hub returns False for both payload rejection and a failed transport write.
+                if rejection is not None:
+                    raise HTTPException(409, rejection)
                 if loop.time() >= expires_at:
                     raise TimeoutError
                 raise HTTPException(503, _transport_error(action))
@@ -226,7 +236,7 @@ async def bind(hub: Hub, agent_id: str, serial: str, platform: str = "android") 
     return Target(agent_id, "android", supported, transport=transport)
 
 
-async def operate(hub: Hub, lease, action: str, **params) -> dict:
+async def operate(hub: Hub, lease, action: str, *, frame_guard: FrameGuard | None = None, **params) -> dict:
     target = lease.unified_target
     if action not in target.action_types:
         raise HTTPException(422, "本次设备绑定未提供这一操作")
@@ -244,7 +254,7 @@ async def operate(hub: Hub, lease, action: str, **params) -> dict:
     pending = asyncio.create_task(request(
         hub, target.agent_id, lease.serial, action, platform=target.platform,
         binding=target.binding, instance_id=target.instance_id, generation=getattr(lease, "agent_generation", None),
-        **params,
+        frame_guard=frame_guard, **params,
     ))
     try:
         return await asyncio.shield(pending)
@@ -308,12 +318,12 @@ def tap_screen(lease, body: Tap) -> Screen:
     return screen
 
 
-async def tap(hub: Hub, lease, body: Tap, screen: Screen) -> dict:
+async def tap(hub: Hub, lease, body: Tap, screen: Screen, *, frame_guard: FrameGuard | None = None) -> dict:
     if screen.observation is not None:
         # Legacy clients can keep clicking their PNG. Re-reading is required to use semantic targets again.
         lease.screen = replace(screen, observation=None)
     result = await operate(
-        hub, lease, "tap", x=body.x, y=body.y,
+        hub, lease, "tap", frame_guard=frame_guard, x=body.x, y=body.y,
         width=screen.width, height=screen.height, display=screen.display,
     )
     body_echo = {
