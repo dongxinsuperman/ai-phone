@@ -5,6 +5,7 @@ import errno
 import os
 import threading
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from websockets.frames import Close
@@ -546,6 +547,42 @@ async def test_vm_handler_exception_reports_failure_and_does_not_break_lane():
     assert client._ws.sent[0]["ok"] is False
 
 
+@pytest.mark.parametrize(("bad_value", "expected", "level"), [
+    ("\ud835", "\ufffd", "WARNING"),
+    ("\udc00😀\ud835\udc65\\ud835", "\ufffd😀𝑥\\ud835", "WARNING"),
+    (object(), None, "ERROR"),
+], ids=["surrogate", "mixed-pairs-and-escapes", "unserializable"])
+async def test_local_frame_errors_are_isolated_and_logs_only_identify_request(bad_value, expected, level):
+    client = make_client()
+    client._ensure_events()
+    client._ws = ws = AsyncMock()
+    fields = {"type": P.MSG_UNIFIED_OPERATION_RESULT, "request_id": "req-1", "serial": "192.0.2.1:5555"}
+    records = []
+    sink = ws_client_module.logger.add(lambda entry: records.append(entry.record), level="WARNING")
+    try:
+        sent = await client.send({**fields, "token": "secret-token", "targets": [{"name": bad_value}]})
+        if expected is not None:
+            assert sent is True
+            ws.send.assert_awaited_once()
+            raw = ws.send.await_args.args[0]
+            decoded = json.loads(raw.encode("utf-8"))
+            assert decoded["targets"][0]["name"] == expected
+            json.dumps(decoded, ensure_ascii=False).encode("utf-8")
+        else:
+            assert sent is False
+            ws.send.assert_not_awaited()
+        assert await client.send({**fields, "name": "下一台𝑥😀"})
+        assert "下一台𝑥😀" in ws.send.await_args.args[0]
+    finally:
+        ws_client_module.logger.remove(sink)
+    assert [record["level"].name for record in records] == [level]
+    message = records[0]["message"]
+    assert all(f"{key}={value}" in message for key, value in fields.items())
+    assert "secret-token" not in message and "targets" not in message
+    assert not client._send_failed.is_set() and client._hello_sent
+    ws.close.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_send_failure_closes_transport_and_wakes_session():
     never = asyncio.Event()
@@ -802,6 +839,27 @@ async def test_failed_vm_status_is_retained_until_reconnected_hello():
     await client._on_connected()
     assert client._ws.sent[1] == status
     assert not client._vm_status_outbox
+
+
+async def test_unserializable_queued_status_cannot_block_hello_and_next_replay():
+    client = make_client()
+    status = {"type": P.MSG_VM_STATUS, "vm_id": "A", "request_id": "start", "state": "running"}
+    assert not await client.send({**status, "details": object()})
+    next_status = {**status, "vm_id": "B", "request_id": "next"}
+    assert not await client.send(next_status)
+    client._ws = AsyncMock()
+    client._ws.send.side_effect = [None, BrokenPipeError()]
+    with pytest.raises(ConnectionError, match="pending VM status"):
+        await client._on_connected()
+    assert client._send_failed.is_set()
+    assert list(client._vm_status_outbox.values()) == [next_status]
+
+    client._send_failed.clear()
+    client._ws = MessageWs([])
+    await client._on_connected()
+    assert client._ws.sent[0]["type"] == P.MSG_HELLO
+    assert client._ws.sent[1:] == [next_status]
+    assert not client._send_failed.is_set() and not client._vm_status_outbox
 
 
 @pytest.mark.asyncio

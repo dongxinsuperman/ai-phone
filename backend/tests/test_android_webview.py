@@ -1,8 +1,41 @@
 import io
+import json
+import shutil
+import subprocess
 
+import pytest
 from PIL import Image, ImageDraw
 
 from ai_phone.agent import android_webview as webview
+
+
+def test_webview_labels_truncate_by_code_point_and_replace_lone_surrogates():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node.js is required to execute the WebView script")
+    script = r"""
+    const window = {}, innerWidth = 100, innerHeight = 100, devicePixelRatio = 1;
+    const getComputedStyle = () => ({visibility: "visible", opacity: 1});
+    const button = {
+        getBoundingClientRect: () => ({left: 0, top: 0, right: 100, bottom: 100}),
+        getAttribute: key => key === "role" ? "button" : null,
+        hasAttribute: () => false, matches: () => false, closest: () => null, querySelectorAll: () => []
+    };
+    const document = {
+        visibilityState: "visible", querySelectorAll: () => [button],
+        elementFromPoint: () => button, getElementById: () => null
+    };
+    const labels = ["a".repeat(159) + "\u{1D465}tail", " \uD835ok\uDC00  😀 ", "😀".repeat(161)];
+    console.log(JSON.stringify(labels.map(label => {
+        button.innerText = label;
+        return (""" + webview._READ_ACTIONS + """).targets[0].name;
+    })));
+    """
+    result = subprocess.run([node, "-e", script], capture_output=True, check=True, timeout=10)
+    labels = json.loads(result.stdout)
+    assert labels == ["a" * 159 + "𝑥", "\ufffdok\ufffd 😀", "😀" * 160]
+    for label in labels:
+        label.encode("utf-8")
 
 
 def page_picture():

@@ -1,9 +1,10 @@
 """Exercise the HTTP and Agent operation contracts without native ADB direct access."""
 import asyncio
 import io
+import json
 import time
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from adbutils import AdbDeviceInfo
@@ -14,12 +15,41 @@ from ai_phone.agent import (
     harmony_sim_observation, ios_sim_observation, ios_usb_observation, mobile_sim_operations,
     operation_deadline, unified_operations,
 )
+from ai_phone.agent.ws_client import AgentWSClient
 from ai_phone.ai_connect import api, unified
 from ai_phone.ai_connect.agent_channel import NativeAgentChannel
 from ai_phone.server.hub import Hub
 from ai_phone.server.models import Device
 from ai_phone.server.ws.agent_ws import _dispatch
 from ai_phone.shared import protocol as P
+
+
+async def test_unserializable_reply_fails_one_operation_without_retrying_the_action(monkeypatch):
+    client = AgentWSClient("ws://unused", "test", "agent", "test")
+    client._ensure_events()
+    client._hello_sent = True
+    client._ws = ws = AsyncMock()
+    execute = Mock(side_effect=[{"targets": [object()]}, {}, {}])
+    monkeypatch.setattr(unified_operations, "execute", execute)
+
+    first = {"request_id": "one", "serial": "phone-1"}
+    await unified_operations._run(client, first)
+    ws.send.assert_awaited_once()
+    result = json.loads(ws.send.await_args.args[0])
+    assert result == {**first, "type": P.MSG_UNIFIED_OPERATION_RESULT, "ok": False,
+                      "status": 502, "error": "设备操作回执序列化失败，执行结果未知"}
+    execute.assert_called_once_with(first)
+    await unified_operations._run(client, {"request_id": "two", "serial": "phone-2"})
+    assert json.loads(ws.send.await_args.args[0])["ok"] is True
+    assert not client._send_failed.is_set()
+    ws.close.assert_not_awaited()
+
+    client.send = AsyncMock(wraps=client.send)
+    ws.send.side_effect = BrokenPipeError()
+    await unified_operations._run(client, {"request_id": "three", "serial": "phone-2"})
+    client.send.assert_awaited_once()
+    assert ws.send.await_count == 3 and client._send_failed.is_set()
+    ws.close.assert_awaited_once()
 
 
 @pytest.mark.parametrize("queue_time", [2, 6])

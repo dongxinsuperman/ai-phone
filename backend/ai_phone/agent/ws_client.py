@@ -14,6 +14,7 @@ import json
 import math
 import os
 import platform
+import re
 import socket
 import time
 import uuid
@@ -38,6 +39,7 @@ DeviceProvider = Callable[[], List[Dict[str, Any]]]  # 无参，返回 device di
 _BACKOFF_STEPS = (1.0, 2.0, 5.0, 10.0, 15.0)
 _DEFAULT_AGENT_WS_PATH = "/ws/agent"
 _PENDING_CLOCK_PINGS_LIMIT = 64
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 
 # Only VM control work leaves the receive lane. Run, input, mirror and config
 # handlers keep their existing ordering. A lane is one VM, or one platform's
@@ -53,6 +55,15 @@ _VM_MESSAGES = {
 }
 _VM_STATUS_TYPES = {P.MSG_VM_STATUS, P.MSG_HARMONY_VM_STATUS, P.MSG_IOS_SIM_VM_STATUS}
 _VM_OUTBOX_LIMIT = 128
+
+
+def _frame_context(payload: dict) -> str:
+    # Never log the payload or exception text. Only allow bounded protocol identifiers.
+    def identifier(key):
+        value = payload.get(key)
+        return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value) else "-"
+
+    return " ".join(f"{key}={identifier(key)}" for key in ("type", "request_id", "serial"))
 
 
 @dataclass
@@ -173,6 +184,11 @@ class AgentWSClient:
         trace = self._connection_trace
         return trace.server_clock if trace is not None else None
 
+    @property
+    def active_generation(self) -> int | None:
+        """A transport failure ends this generation's ability to send, even before close completes."""
+        return self._connection_generation if self._ws is not None and self._hello_sent else None
+
     def _ensure_events(self) -> None:
         """在 running loop 里创建 Event，保证它们绑在正确的 loop 上。"""
         if self._stop is None:
@@ -238,10 +254,13 @@ class AgentWSClient:
         return True
 
     async def _flush_vm_statuses(self) -> bool:
+        generation = self.active_generation
         while self._vm_status_outbox:
             key = next(iter(self._vm_status_outbox))
             payload = self._vm_status_outbox[key]
-            if not await self._send_frame(payload):
+            sent = await self._send_frame(payload)
+            # Retain transport failures. A locally invalid entry would abort every subsequent handshake.
+            if not sent and (generation is None or self.active_generation != generation):
                 return False
             # A newer result for this operation can arrive while ws.send drains.
             if self._vm_status_outbox.get(key) is payload:
@@ -260,12 +279,16 @@ class AgentWSClient:
             # its own queue. Neither may precede the connection's hello.
             return False
         try:
-            await ws.send(json.dumps(payload, ensure_ascii=False))
-            if trace is not None:
-                trace.sent_at = time.monotonic()
-                if (kind := payload.get("type")) in (P.MSG_PING, P.MSG_PONG):
-                    trace.heartbeats[kind, "sent"] = trace.sent_at
-            return True
+            frame = json.dumps(payload, ensure_ascii=False)
+            if not frame.isascii() and _SURROGATE.search(frame):
+                # Preserve valid UTF-16 pairs and replace only unpaired units with U+FFFD.
+                frame = frame.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+                logger.warning("Agent WS 帧已清理 UTF-16 代理码元 | {}", _frame_context(payload))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Agent WS 帧序列化失败 {} | {}", type(exc).__name__, _frame_context(payload))
+            return False
+        try:
+            await ws.send(frame)
         except Exception as exc:  # noqa: BLE001
             if trace is not None and trace.send_error is None:
                 trace.send_error = exc
@@ -283,6 +306,11 @@ class AgentWSClient:
                 except Exception:  # noqa: BLE001
                     pass
             return False
+        if trace is not None:
+            trace.sent_at = time.monotonic()
+            if (kind := payload.get("type")) in (P.MSG_PING, P.MSG_PONG):
+                trace.heartbeats[kind, "sent"] = trace.sent_at
+        return True
 
     async def stop(self) -> None:
         self._ensure_events()

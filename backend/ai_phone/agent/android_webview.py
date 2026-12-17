@@ -76,7 +76,15 @@ _READ_ACTIONS = r"""(() => {
         for (let node = el; node; node = node.parentElement) if (candidates.has(node)) return node;
         return null;
     };
-    const text = (value) => (value || "").replace(/\s+/g, " ").trim().slice(0, 160);
+    const text = (value) => {
+        const chars = [];
+        // String iteration keeps pairs together, so a single surrogate is always unpaired.
+        for (const ch of (value || "").replace(/\s+/g, " ").trim()) {
+            chars.push(ch.length === 1 && /[\uD800-\uDFFF]/.test(ch) ? "\uFFFD" : ch);
+            if (chars.length === 160) break;
+        }
+        return chars.join("");
+    };
     for (const [el, candidate] of candidates) {
         const [x1, y1, x2, y2] = candidate.box;
         const midX = (x1 + x2) / 2, midY = (y1 + y2) / 2;

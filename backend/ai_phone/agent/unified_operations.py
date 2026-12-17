@@ -304,11 +304,13 @@ _tasks: set[asyncio.Task] = set()
 
 
 async def _run(client, message: dict) -> None:
-    reply = {
+    generation = getattr(client, "active_generation", None)
+    envelope = {
         "type": P.MSG_UNIFIED_OPERATION_RESULT,
         "request_id": message.get("request_id"),
         "serial": message.get("serial"),
     }
+    reply = envelope.copy()
     try:
         result = await asyncio.to_thread(execute, message)
     except (OperationError, observation_io.UiError) as exc:
@@ -319,7 +321,12 @@ async def _run(client, message: dict) -> None:
         reply.update(ok=False, status=502, error="设备操作中断，执行结果未知")
     else:
         reply.update(ok=True, **result)
-    await client.send(reply)
+    sent = await client.send(reply)
+    if sent is False and generation is not None and client.active_generation == generation:
+        # Only local serialization can fail and leave this reply's connection active.
+        await client.send({
+            **envelope, "ok": False, "status": 502, "error": "设备操作回执序列化失败，执行结果未知",
+        })
 
 
 async def handle(client, message: dict) -> None:
