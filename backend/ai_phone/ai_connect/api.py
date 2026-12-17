@@ -710,8 +710,13 @@ async def unified_screen(ident: str, request: Request, store: DeviceLockStore = 
         await direct.renew(lease, store)
         if "observe" in lease.unified_target.action_types:
             lease.screen = None
+        revision = lease.native_revision
         result = await unified.screenshot(hub, lease)
         direct.check_lease(lease, store)
+        # A native ADB write can invalidate the screen while the screenshot is in flight.
+        if lease.unified_target.platform == "android" and lease.native_revision != revision:
+            lease.screen = None
+            raise HTTPException(409, "截图期间有原生操作可能改变画面，请重新截图")
         if "observe" not in lease.unified_target.action_types:
             lease.needs_observation = False
         return result

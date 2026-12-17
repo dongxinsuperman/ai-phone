@@ -416,6 +416,66 @@ async def test_native_activity_invalidates_only_its_own_frame_and_an_overlapping
     assert fresh["frame_id"] != first["frame_id"] and fresh["native"] == first["native"]
 
 
+@pytest.mark.parametrize("reconnect", [False, True], ids=["active", "resumed"])
+@pytest.mark.parametrize("supports_observe", [True, False], ids=["observe", "screen-only"])
+async def test_android_screen_rejects_native_write_during_capture(
+    client, app, agent, reconnect, supports_observe,
+):
+    hub = agent.hub
+    capabilities = [P.CAP_UNIFIED_OPERATIONS]
+    if supports_observe:
+        capabilities.append(P.CAP_ANDROID_OBSERVATION)
+    hub.set_agent_capabilities("agent", capabilities)
+    session, headers = await claim(client, "usb-one")
+    direct = api.state(app)
+    lease = direct.leases[session["session_id"]]
+    screen_url, tap_url = session["api"]["screenshot"], session["api"]["tap"]
+    previous = await client.get(screen_url, headers=headers)
+    point = {"frame_id": previous.headers["x-ai-phone-frame-id"], "x": 4, "y": 7}
+
+    if reconnect:
+        await hub.unregister_agent("agent", ws=agent)
+        conn = await hub.register_agent("agent", "mac", "Darwin", agent, host_id="usb-host")
+        conn.native_channel = NativeAgentChannel(agent)
+        conn.native_channel.devices = agent.transports.copy()
+        hub.set_agent_capabilities("agent", capabilities)
+        await hub.set_devices("agent", set(agent.transports))
+
+    async def capture_during(activity):
+        captured, deliver = asyncio.Event(), asyncio.Event()
+        send = agent.send_json
+
+        async def delayed(message):
+            await send(message)
+            # Hold the completed PNG until the native operation has been reported.
+            captured.set()
+            await deliver.wait()
+
+        agent.send_json = delayed
+        pending = asyncio.create_task(client.get(screen_url, headers=headers))
+        try:
+            await asyncio.wait_for(captured.wait(), 2)
+            await activity(lease, agent.store, hub)
+        finally:
+            deliver.set()
+            agent.send_json = send
+            result = await pending
+        return result
+
+    rejected = await capture_during(direct.activity)
+    assert rejected.status_code == 409 and "x-ai-phone-frame-id" not in rejected.headers
+    assert lease.screen is None and lease.needs_observation is reconnect
+    assert (await client.post(tap_url, headers=headers, json=point)).status_code == 409
+    assert not agent.mutations()
+
+    # A read-only native command renews the same lease without invalidating the retry.
+    fresh = await capture_during(direct.renew_activity)
+    assert fresh.status_code == 200 and lease.needs_observation is (reconnect and supports_observe)
+    point["frame_id"] = fresh.headers["x-ai-phone-frame-id"]
+    assert (await client.post(tap_url, headers=headers, json=point)).status_code == 200
+    assert [call["action"] for call in agent.mutations()] == ["tap"]
+
+
 async def test_agent_id_reregistered_on_another_host_cannot_operate_the_claimed_phone(client, agent):
     lease, headers = await claim(client, "usb-one")
     frame = await observe(client, lease, headers)
