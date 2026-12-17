@@ -727,7 +727,8 @@ async def unified_tap(ident: str, body: unified.Tap, request: Request, store: De
         if not lease.unified_target or "tap" not in lease.unified_target.action_types:
             raise HTTPException(409, "本次占用未提供统一操作")
         direct.check_operation_target(lease, store, hub)
-        if lease.needs_observation:
+        # A fresh Android screenshot authorizes only a frame-bound tap. /act still requires observe.
+        if lease.needs_observation and (lease.unified_target.platform != "android" or lease.screen is None):
             raise HTTPException(409, "设备已重连，请先获取当前画面")
         screen = unified.tap_screen(lease, body)
         await direct.renew(lease, store)

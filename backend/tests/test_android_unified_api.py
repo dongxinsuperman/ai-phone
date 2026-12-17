@@ -483,13 +483,58 @@ async def test_same_host_recovers_only_the_original_android_lease(client, app, a
     assert store.peek(serial) is old_lock
     assert (await client.post(session["api"]["act"], headers=headers, json={"action": "home"})).status_code == 409
     assert not replacement.calls
+    tap_url = session["api"]["tap"]
+    point = {"frame_id": previous["frame_id"], "x": 4, "y": 7}
+    missing = await client.post(tap_url, headers=headers, json=point)
+    assert missing.status_code == 409 and missing.json()["detail"] == "设备已重连，请先获取当前画面"
+    raw = await client.get(session["api"]["screenshot"], headers=headers)
+    assert raw.status_code == 200
+    old = await client.post(tap_url, headers=headers, json=point)
+    assert old.status_code == 409 and old.json()["detail"] == "请使用本次占用的最新截图"
+    assert (await client.post(session["api"]["act"], headers=headers, json={"action": "home"})).status_code == 409
+    point["frame_id"] = raw.headers["x-ai-phone-frame-id"]
+    assert (await client.post(tap_url, headers=headers, json=point)).status_code == 200
+    assert (await client.post(tap_url, headers=headers, json=point)).status_code == 409
+    assert (await client.post(session["api"]["act"], headers=headers, json={"action": "home"})).status_code == 409
+    assert [call["action"] for call in replacement.mutations()] == ["tap"]
+
     current = await observe(client, session, headers)
     assert current["frame_id"] != previous["frame_id"]
     assert (await client.post(session["api"]["act"], headers=headers,
                               json={**stale, "frame_id": current["frame_id"]})).status_code == 200
-    assert [call["action"] for call in replacement.mutations()] == ["tap"]
+    assert (await client.post(session["api"]["act"], headers=headers, json={"action": "home"})).status_code == 200
+    assert [call["action"] for call in replacement.mutations()] == ["tap", "tap", "home"]
     assert (await client.delete(session["release"], headers=headers)).status_code == 204
     assert store.peek(serial) is None
+
+
+@pytest.mark.parametrize(("platform", "protocol"), [("ios", "wda-http"), ("harmony", "hdc-server")])
+async def test_non_android_reconnect_still_requires_observe_after_screen(client, app, agent, monkeypatch,
+                                                                       platform, protocol):
+    serial = "usb-one"
+    host = agent.hub.agent_native_channel("agent")
+    transport = 7 if platform == "ios" else "a" * 64
+    inventory = host.wda_devices if platform == "ios" else host.hdc_devices
+    inventory[serial] = transport
+    lock = await agent.store.acquire(serial, "test", "direct", ttl_seconds=api.LEASE_SECONDS)
+    target = unified.Target("agent", platform, ("observe", "screenshot", "tap"), transport)
+    lease = api.state(app).leases["mobile"] = api.Lease(
+        serial, "usb-host", transport, lock.token, lock.last_heartbeat_at + lock.ttl_seconds,
+        target, {"native": {"protocol": protocol}}, agent_generation=object(),
+    )
+
+    async def operate(_hub, _lease, action, **params):
+        assert action == "screenshot"
+        return agent.observation(serial)
+
+    monkeypatch.setattr(unified, "operate", operate)
+    headers = {"Authorization": "Bearer " + lease.secret}
+    base = api.BASE + "/sessions/mobile"
+    raw = await client.get(base + "/screen", headers=headers)
+    assert raw.status_code == 200 and lease.needs_observation
+    point = {"frame_id": raw.headers["x-ai-phone-frame-id"], "x": 4, "y": 7}
+    denied = await client.post(base + "/tap", headers=headers, json=point)
+    assert denied.status_code == 409 and denied.json()["detail"] == "设备已重连，请先获取当前画面"
 
 
 async def test_marked_screenshot_and_located_text_have_the_same_contract_on_observe_and_act(client, agent):
